@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2026 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -25,34 +25,31 @@
 
 #include <common/Path.h>
 
-// Worker thread that flattens the user's pending share intent
-// (explicit-shared paths + recursive-share roots) into a single flat
-// path list ready to drop into CPreferences::shareddir_list. The
-// recursive expansion is the historically-long-running step that used
-// to freeze the Directories preferences panel for minutes when a user
-// right-clicked a deep root like /home — moving it off the UI thread
-// lets the user see a progress bar and cancel cleanly.
+#include "ShareExclude.h" // CShareExcludeFilter
+
+// Worker thread that flattens the user's pending share intent (explicit-shared paths + recursive-
+// share roots) into a single flat path list ready to drop into CPreferences::shareddir_list. The
+// recursive expansion is the historically long-running step that used to freeze the Directories
+// preferences panel for minutes when a user right-clicked a deep root like /home -- moving it off
+// the UI thread lets the user see a progress bar and cancel cleanly.
 //
 // Thread-safety contract:
-//   * The constructor copies its inputs by value into thread-private
-//     storage; the caller can drop its own copies immediately.
-//   * The caller may invoke Cancel() (which calls wxThread::Delete())
-//     from the UI thread at any time. The thread checks via
-//     TestDestroy() between directory enumerations and exits with
-//     m_cancelled=true.
-//   * Progress events are posted to the owner via wxQueueEvent, so the
-//     UI thread receives them in its normal event loop.
-//   * Results are only safe to read after the wxEVT_SHARED_DIRS_APPLY_DONE
-//     event arrives, at which point the worker thread is guaranteed
-//     to be finished.
+//   * The constructor copies its inputs by value into thread-private storage; the caller can drop
+// its own copies immediately.
+//   * The caller may invoke Cancel() (which calls wxThread::Delete()) from the UI thread at any
+// time. The thread checks via TestDestroy() between directory enumerations and exits with
+// m_cancelled=true.
+//   * Progress events are posted to the owner via wxQueueEvent, so the UI thread receives them in
+// its normal event loop.
+//   * Results are only safe to read after the wxEVT_SHARED_DIRS_APPLY_DONE event arrives, at which
+// point the worker thread is guaranteed to be finished.
 class CSharedDirsApplyTask : public wxThread
 {
 public:
 	typedef std::vector<CPath> PathList;
 
-	CSharedDirsApplyTask(const PathList & explicit_shares,
-		const PathList & recursive_shares,
-		wxEvtHandler * owner);
+	CSharedDirsApplyTask(
+		const PathList &explicit_shares, const PathList &recursive_shares, wxEvtHandler *owner);
 
 	// Request graceful termination from the UI thread. Returns once
 	// the worker has acknowledged the cancel and exited.
@@ -60,31 +57,33 @@ public:
 
 	// Read-after-done accessors. Calling these while the thread is
 	// still running is undefined.
-	const PathList & GetExpandedShares() const { return m_output; }
-	bool             WasCancelled() const      { return m_cancelled.load(); }
-	size_t           GetTotalScanned() const   { return m_scanned.load(); }
+	const PathList &GetExpandedShares() const { return m_output; }
+	bool WasCancelled() const { return m_cancelled.load(); }
+	size_t GetTotalScanned() const { return m_scanned.load(); }
 
 protected:
 	ExitCode Entry() override;
 
 private:
-	void ExpandRecursive(const CPath & root);
+	void ExpandRecursive(const CPath &root);
 	void PostProgress();
 
-	PathList            m_explicit;     // copy of the caller's explicit shares
-	PathList            m_recursive;    // copy of the caller's recursive intents
-	wxEvtHandler *      m_owner;
-	PathList            m_output;       // flat path list, filled during Entry()
+	PathList m_explicit;  // copy of the caller's explicit shares
+	PathList m_recursive; // copy of the caller's recursive intents
+	wxEvtHandler *m_owner;
+	PathList m_output; // flat path list, filled during Entry()
+	// Private copy: the live filter's wxRegEx is not safe to match from this thread while the
+	// main thread uses it.
+	CShareExcludeFilter m_excludeFilter;
 
-	std::atomic<size_t> m_scanned{0};   // directories visited so far
-	std::atomic<bool>   m_cancelled{false};
-	size_t              m_lastReportedScanned = 0;
+	std::atomic<size_t> m_scanned{ 0 }; // directories visited so far
+	std::atomic<bool> m_cancelled{ false };
+	size_t m_lastReportedScanned = 0;
 };
 
-// Events posted from the worker thread to the owner. The owner is
-// expected to be a wxEvtHandler subclass that binds these via
-// Bind(wxEVT_SHARED_DIRS_APPLY_PROGRESS, ...).
+// Events posted from the worker thread to the owner, which is expected to be a wxEvtHandler
+// subclass binding them via Bind(wxEVT_SHARED_DIRS_APPLY_PROGRESS, ...).
 wxDECLARE_EVENT(wxEVT_SHARED_DIRS_APPLY_PROGRESS, wxThreadEvent);
-wxDECLARE_EVENT(wxEVT_SHARED_DIRS_APPLY_DONE,     wxThreadEvent);
+wxDECLARE_EVENT(wxEVT_SHARED_DIRS_APPLY_DONE, wxThreadEvent);
 
 #endif // SHAREDDIRSAPPLYTASK_H

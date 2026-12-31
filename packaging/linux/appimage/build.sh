@@ -6,6 +6,15 @@ set -euo pipefail
 
 REPO=/work
 ARCH=$(uname -m)
+# Release-asset architecture label. ARCH stays as uname -m for linuxdeploy
+# (which embeds it as AppImage metadata and validates against the host)
+# but the output filename uses the Windows-style x64 / arm64 spelling so
+# automation can pin by string across all OSes (#764).
+case "${ARCH}" in
+    x86_64)  ARCH_LABEL=x64   ;;
+    aarch64) ARCH_LABEL=arm64 ;;
+    *)       ARCH_LABEL="${ARCH}" ;;
+esac
 # Build tree lives inside the container, not under /work. This keeps each
 # run hermetic — cmake's check_cxx_source_compiles cache survives in
 # CMakeCache.txt, so a previous run with stale (e.g. pre-libcurl) wx
@@ -31,8 +40,13 @@ cmake -B "${BUILD_DIR}" -S "${REPO}" -G Ninja \
     -DBUILD_REMOTEGUI=YES \
     -DBUILD_DAEMON=YES \
     -DBUILD_AMULECMD=YES \
+    -DBUILD_AMULEAPI=YES \
     -DBUILD_ED2K=YES \
     -DBUILD_WEBSERVER=YES \
+    -DBUILD_CAS=YES \
+    -DBUILD_WXCAS=YES \
+    -DBUILD_ALC=YES \
+    -DBUILD_ALCC=YES \
     -DENABLE_NLS=YES \
     -DENABLE_UPNP=YES \
     -DENABLE_IP2COUNTRY=YES
@@ -53,7 +67,7 @@ DESTDIR="${APPDIR}" cmake --install "${BUILD_DIR}"
 #    invokes the daemon, amulegui invokes the remote GUI, and so on.
 #    Listing each via --executable makes linuxdeploy walk their .so
 #    deps and bundle every transitive library.
-EXTRA_BINS=(amuled amulegui amulecmd amuleweb ed2k)
+EXTRA_BINS=(amuled amulegui amulecmd amuleweb amuleapi ed2k cas wxcas alc alcc)
 EXEC_ARGS=()
 for bin in "${EXTRA_BINS[@]}"; do
     if [ -x "${APPDIR}/usr/bin/${bin}" ]; then
@@ -113,7 +127,48 @@ linuxdeploy \
 ( cd "${APPDIR}/usr/lib" \
     && rm -f libreadline.so* libhistory.so* libtinfo.so* )
 
-# 6. Seal the AppDir into the final AppImage with appimagetool directly.
+# 6. License files for everything bundled, under usr/share/licenses: dpkg
+#    names the package of each bundled library and of the header-only and
+#    static code built into the binaries; the libraries built from source in
+#    the Dockerfile left theirs under /usr/local/share/licenses.
+LICENSE_DIR="${APPDIR}/usr/share/licenses"
+mkdir -p "${LICENSE_DIR}"
+cp -R /usr/local/share/licenses/. "${LICENSE_DIR}/"
+PKGS=()
+while IFS= read -r lib; do
+    name=$(basename "${lib}")
+    if owner=$(dpkg -S "*/${name}" 2>/dev/null | sed -n 1p) && [ -n "${owner}" ]; then
+        PKGS+=("${owner%%[:,]*}")
+    elif [ ! -e "/usr/local/lib/${name}" ]; then
+        echo "warning: no package owns ${name}" >&2
+    fi
+done < <(find "${APPDIR}/usr/lib" -name '*.so*' \( -type f -o -type l \))
+for header in /usr/include/boost/version.hpp /usr/include/crypto++/config.h; do
+    if owner=$(dpkg -S "${header}" 2>/dev/null); then
+        PKGS+=("${owner%%[:,]*}")
+    else
+        echo "warning: no package owns ${header}" >&2
+    fi
+done
+MISSING=()
+for pkg in $(printf '%s\n' "${PKGS[@]}" | sort -u); do
+    if [ -e "/usr/share/doc/${pkg}/copyright" ]; then
+        install -Dm644 "/usr/share/doc/${pkg}/copyright" "${LICENSE_DIR}/${pkg}/copyright"
+    else
+        MISSING+=("${pkg}")
+    fi
+done
+echo "==> Collected licenses for $(ls "${LICENSE_DIR}" | wc -l) packages"
+if [ ${#MISSING[@]} -gt 0 ]; then
+    echo "warning: no copyright file for: ${MISSING[*]}" >&2
+fi
+
+# The SNI host searches this exported theme path in its own process.
+# Ship the hicolor index so GTK can discover scalable/apps inside the AppDir.
+install -Dm644 /usr/share/icons/hicolor/index.theme \
+    "${APPDIR}/usr/share/icons/hicolor/index.theme"
+
+# 7. Seal the AppDir into the final AppImage with appimagetool directly.
 #    We deliberately do NOT use `linuxdeploy --output appimage` here
 #    because it re-walks the binaries' library deps and would re-bundle
 #    everything we just stripped. appimagetool is purely a packager —
@@ -121,11 +176,11 @@ linuxdeploy \
 appimagetool \
     --no-appstream \
     "${APPDIR}" \
-    "${BUILD_DIR}/aMule-${VERSION}-${ARCH}.AppImage"
+    "${BUILD_DIR}/aMule-${VERSION}-Linux-${ARCH_LABEL}.AppImage"
 
 # Move the produced AppImage out to the bind-mounted artifact dir so
 # the host can pick it up.
-mv aMule-*-*.AppImage "${ARTIFACT_DIR}/"
+mv aMule-*-Linux-*.AppImage "${ARTIFACT_DIR}/"
 
 # The container runs as root; without this, ${ARTIFACT_DIR} and the
 # .AppImage end up root-owned on the host and the invoking user can't
@@ -135,4 +190,4 @@ if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
     chown -R "${HOST_UID}:${HOST_GID}" "${ARTIFACT_DIR}"
 fi
 
-echo "==> Produced ${ARTIFACT_DIR}/$(basename ${ARTIFACT_DIR}/aMule-*-*.AppImage)"
+echo "==> Produced ${ARTIFACT_DIR}/$(basename ${ARTIFACT_DIR}/aMule-*-Linux-*.AppImage)"

@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,12 +26,12 @@
 #ifndef STATISTICSDLG_H
 #define STATISTICSDLG_H
 
-#include <wx/panel.h>		// Needed for wxPanel
+#include <wx/panel.h> // Needed for wxPanel
 #include <wx/colour.h>
 
-#include <set>			// Needed for std::set
+#include <set> // Needed for std::set
 
-typedef std::set<uint32_t>	NodeIdSet;
+typedef std::set<uint32_t> NodeIdSet;
 
 class COScopeCtrl;
 class CStatistics;
@@ -39,7 +39,7 @@ class CStatTreeItemBase;
 class CECTag;
 class wxTreeCtrl;
 class wxTreeItemId;
-//struct UpdateInfo;
+// struct UpdateInfo;
 typedef struct UpdateInfo GraphUpdateInfo;
 
 // CStatisticsDlg panel
@@ -50,30 +50,56 @@ class CStatisticsDlg : public wxPanel
 	friend class CPreferences;
 
 public:
-	CStatisticsDlg(wxWindow* pParent, CStatistics* stats);
+	CStatisticsDlg(wxWindow *pParent, CStatistics *stats);
 	~CStatisticsDlg();
 
-	void UpdateStatGraphs(const uint32 peakconnections, const GraphUpdateInfo& update);
+	void UpdateStatGraphs(const uint32 peakconnections, const GraphUpdateInfo &update);
 	void SetUpdatePeriod(int step);
 	void ResetAveragingTime();
 	void ShowStatistics(bool init = false);
 	void SetARange(bool SetDownload, int maxValue);
-	void FillTree(CStatTreeItemBase* statssubtree, wxTreeItemId& StatsGUITree, const NodeIdSet& expandednodes);
-	void GetExpandedNodes(NodeIdSet& nodeset, const wxTreeItemId& root);
+	void FillTree(
+		CStatTreeItemBase *statssubtree, wxTreeItemId &StatsGUITree, const NodeIdSet &expandednodes);
+	void GetExpandedNodes(NodeIdSet &nodeset, const wxTreeItemId &root);
 	void Init();
 	void InitTree();
 	void InitGraphs();
 	void ApplyStatsColor(int index);
 	void RebuildStatTreeRemote(const CECTag *);
-	static const wxColour& getColors(unsigned num);
-	COScopeCtrl* GetDLScope() { return pscopeDL; };
-	COScopeCtrl* GetConnScope() { return pscopeConn; };
+	static const wxColour &getColors(unsigned num);
+
+	// Colour indexes shared by every graph in the GUI.
+	enum
+	{
+		kGraphBackgroundColor = 0,
+		kGraphGridColor = 1
+	};
+
+	// One trend's colour wiring: which preference colour drives it and which legend swatch
+	// shows the same colour beside the graph. CKadDlg describes its graph with these too, so
+	// both panels colour their graphs through the code below rather than each rolling its own.
+	struct GraphColorSlot
+	{
+		unsigned colorIndex; // index into getColors()
+		unsigned iTrend;     // trend within the graph
+		int swatchId;        // CColorFrameCtrl showing the same colour
+		// wxTRANSLATE'd copy of the legend text beside the swatch; the
+		// graph shows it in its hover readout.
+		const char *label;
+	};
+
+	// Background and grid are the same two colours for every graph.
+	static void ApplyGraphFrameColors(COScopeCtrl *scope);
+	// panel is the window holding slot.swatchId.
+	static void ApplyGraphSlot(wxWindow *panel, COScopeCtrl *scope, const GraphColorSlot &slot);
+	COScopeCtrl *GetDLScope() { return pscopeDL; };
+	COScopeCtrl *GetConnScope() { return pscopeConn; };
 
 protected:
 	static wxColour acrStat[15];
-	COScopeCtrl* pscopeDL,*pscopeUL,*pscopeConn;
-	wxTreeCtrl* stattree;
-	CStatistics* m_stats;
+	COScopeCtrl *pscopeDL, *pscopeUL, *pscopeConn;
+	wxTreeCtrl *stattree;
+	CStatistics *m_stats;
 };
 
 #endif // STATISTICSDLG_H

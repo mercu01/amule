@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -28,27 +28,22 @@
 class wxString;
 
 // Returns the textual representation of a priority value
-wxString PriorityToStr( int priority, bool isAuto );
+wxString PriorityToStr(int priority, bool isAuto);
 
 // Returns the textual representation of download states
-wxString DownloadStateToStr( int state, bool queueFull );
+wxString DownloadStateToStr(int state, bool queueFull);
 
-/**
- * @return Human-readable client software name.
- */
-const wxString GetSoftName( unsigned int software_ident );
+/// @return Human-readable client software name.
+const wxString GetSoftName(unsigned int software_ident);
 
 /**
  * Get "Source From" text, i.e. where we got the source from.
- *
  * @param source_from A ESourceFrom enum value.
  * @return Human-readable text for the ESourceFrom enum values.
  */
 wxString OriginToText(unsigned int source_from);
 
-/**
- * @return The textual representation of a partfile conversion state.
- */
+/// @return The textual representation of a partfile conversion state.
 wxString GetConversionState(unsigned int state);
 
 #endif /* DATATOTEXT_H */

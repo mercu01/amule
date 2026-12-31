@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Marcelo Roberto Jimenez ( phoenix@amule.org )
-// Copyright (c) 2006-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,13 +23,10 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #ifndef TERMINATIONPROCESS_H
 #define TERMINATIONPROCESS_H
 
-
 #include <wx/process.h>
-
 
 // This is the handler for process termination events.
 // Used on some calls to wxExecute().
@@ -43,6 +40,4 @@ private:
 	wxString m_cmd;
 };
 
-
 #endif // TERMINATIONPROCESS_H
-

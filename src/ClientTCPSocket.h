@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -23,20 +23,21 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-//
 // Handling incoming connections (up or downloadrequests)
-//
 
 #ifndef CLIENTTCPSOCKET_H
 #define CLIENTTCPSOCKET_H
 
-#include "EMSocket.h"		// Needed for CEMSocket
+#include "EMSocket.h" // Needed for CEMSocket
+#ifdef AMULE_UTP_TRANSPORT
+#include "UtpDialPolicy.h" // Needed for the incoming SYN winner token
+#endif
+
+#include <atomic>
 
 class CProxyData;
 
-//------------------------------------------------------------------------------
 // CClientTCPSocket
-//------------------------------------------------------------------------------
 
 class CUpDownClient;
 class CPacket;
@@ -45,47 +46,91 @@ class CTimerWnd;
 class CClientTCPSocket : public CEMSocket
 {
 public:
-	CClientTCPSocket(CUpDownClient* in_client = NULL, const CProxyData *ProxyData = NULL);
+	enum class AdmissionTransport
+	{
+		TCP,
+		UTP,
+		QUIC
+	};
+
+	CClientTCPSocket(CUpDownClient *in_client = NULL, const CProxyData *ProxyData = NULL);
 	virtual ~CClientTCPSocket();
 
-	void		Disconnect(const wxString& strReason);
+	void Disconnect(const wxString &strReason);
 
-	bool		InitNetworkData();
+	bool InitNetworkData(AdmissionTransport transport);
+#ifdef AMULE_UTP_TRANSPORT
+	//! Hands this peer's obfuscation preference and hash to an attached stream.
+	void ApplyUtpCryptParameters();
+	bool IsUtpInbound() const;
+	void SetUtpIncomingSynWinner(uint32_t peerToken) { m_utpIncomingSynWinner.Select(peerToken); }
+	bool ConsumeUtpIncomingSynWinner(uint32_t peerToken)
+	{
+		return m_utpIncomingSynWinner.Consume(peerToken);
+	}
+	uint32_t TakeUtpIncomingSynWinner() { return m_utpIncomingSynWinner.Take(); }
+	void ClearUtpIncomingSynWinner() { m_utpIncomingSynWinner.Clear(); }
+#endif
 
-	bool		CheckTimeOut();
+	bool CheckTimeOut();
 
-	void		Safe_Delete();
-	void		Safe_Delete_Client();
+	void Safe_Delete();
+	void Safe_Delete_Client();
 
-	void		OnConnect(int nErrorCode) override;
-	void		OnSend(int nErrorCode) override;
-	void		OnReceive(int nErrorCode) override;
+	void OnConnect(int nErrorCode) override;
+	void OnSend(int nErrorCode) override;
+	void OnReceive(int nErrorCode) override;
 
-	void		OnClose(int nErrorCode) override;
-	void		OnError(int nErrorCode) override;
+	void OnClose(int nErrorCode) override;
+	void OnError(int nErrorCode) override;
 
-	uint32		GetRemoteIP() const { return m_remoteip; }
+	//! Legacy IPv4 accessor; use GetRemoteAddress() for the authoritative peer identity.
+	uint32 GetRemoteIP() const { return m_remoteip; }
+	//! Accepted socket peer: mapped IPv4 is canonicalized to plain IPv4 at ingress;
+	//! native IPv6 retains its family and scope. Use IndexKey() for client identity.
+	const CNetworkAddress &GetRemoteAddress() const { return m_remoteAddress; }
 
-	CUpDownClient* GetClient() { return m_client; }
+	CUpDownClient *GetClient() { return m_client; }
 
-	void		SendPacket(CPacket* packet, bool delpacket = true, bool controlpacket = true, uint32 actualPayloadSize = 0) override;
-	SocketSentBytes SendControlData(uint32 maxNumberOfBytesToSend, uint32 overchargeMaxBytesToSend) override;
-	SocketSentBytes SendFileAndControlData(uint32 maxNumberOfBytesToSend, uint32 overchargeMaxBytesToSend) override;
+	void SendPacket(CPacket *packet,
+		bool delpacket = true,
+		bool controlpacket = true,
+		uint32 actualPayloadSize = 0) override;
+	SocketSentBytes SendControlData(
+		uint32 maxNumberOfBytesToSend, uint32 overchargeMaxBytesToSend) override;
+	SocketSentBytes SendFileAndControlData(
+		uint32 maxNumberOfBytesToSend, uint32 overchargeMaxBytesToSend) override;
+
+	// Bypass the global download bandwidth throttler when the inbound peer is really the ed2k
+	// server's HighID-callback probe (#778). CServerSocket already opts out by overriding to
+	// false; this extends the same shape to inbound peer connections whose source IP matches
+	// the connected (or currently connecting) server, so a saturated peer-side budget does not
+	// delay the probe past the server's verification timer and leave us in permanent LowID.
+	// Implemented out of line in the .cpp because it needs theApp / CServerConnect, which the
+	// header cannot see.
+	bool IsDownloadThrottled() const override;
 
 protected:
-	bool		PacketReceived(CPacket* packet) override;
+	bool PacketReceived(CPacket *packet) override;
 
 private:
-	CUpDownClient*	m_client;
+	CUpDownClient *m_client;
+#ifdef AMULE_UTP_TRANSPORT
+	bool TryUtpTcpFallback();
+	bool m_utpFallbackAttempted = false;
+	SUtpIncomingSynWinner m_utpIncomingSynWinner;
+#endif
 
-	bool	ProcessPacket(const uint8_t* packet, uint32 size, uint8 opcode);
-	bool	ProcessExtPacket(const uint8_t* packet, uint32 size, uint8 opcode);
-	bool	ProcessED2Kv2Packet(const uint8_t* packet, uint32 size, uint8 opcode);
-	void	ResetTimeOutTimer();
-	void	SetClient(CUpDownClient* client);
+	bool ProcessPacket(const uint8_t *packet, uint32 size, uint8 opcode);
+	bool ProcessExtPacket(const uint8_t *packet, uint32 size, uint8 opcode);
+	bool ProcessED2Kv2Packet(const uint8_t *packet, uint32 size, uint8 opcode);
+	void ResetTimeOutTimer();
+	void SetClient(CUpDownClient *client);
 
-	uint32	timeout_timer;
-	uint32	m_remoteip;
+	// atomic: the main and throttler threads both reset it
+	std::atomic<uint64> timeout_timer;
+	uint32 m_remoteip;
+	CNetworkAddress m_remoteAddress; // Dial target, or the peer captured at accepted TCP ingress.
 };
 
 #endif // CLIENTTCPSOCKET_H

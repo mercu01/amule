@@ -1,0 +1,313 @@
+name: clang-tidy
+
+on:
+  push:
+    branches: [ "**" ]
+    paths:
+      - 'src/**'
+      - 'unittests/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'config.h.cm'
+      - '.clang-tidy'
+      - '.clang-tidy-new-code'
+      - '.github/workflows/clang-tidy.yml'
+      - '.github/apt-ci.conf'
+      - '.github/actions/apt-install/**'
+  pull_request:
+    branches: [ "**" ]
+    paths:
+      - 'src/**'
+      - 'unittests/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'config.h.cm'
+      - '.clang-tidy'
+      - '.clang-tidy-new-code'
+      - '.github/workflows/clang-tidy.yml'
+      - '.github/apt-ci.conf'
+      - '.github/actions/apt-install/**'
+
+# Supersede an older run only when a newer push makes it pointless, which means
+# within one branch or one PR. The default branch is the exception: every commit
+# on master is its own thing to gate, and merges land minutes apart while Tier-1
+# takes ten. A group shared by all of master therefore had each merge cancel the
+# run of the merge before it, so that commit was never gated and never wrote the
+# ccache/ctcache that only master runs save -- leaving the next run colder too.
+#
+# Keying master runs on the commit gives each its own group, so nothing cancels
+# them and bursts of merges analyze in parallel. Turning cancellation off for
+# master instead would not do: GitHub keeps at most one pending run per group,
+# so a third merge would still discard the second.
+#
+# The two events do not share a group and never did: a PR branch push fires
+# `push` at refs/heads/<branch> and `pull_request` at refs/pull/<n>/merge.
+concurrency:
+  group: clang-tidy-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/master' && github.sha || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # cache-save-newest lists the repository's caches and deletes the generations
+  # its save replaces.
+  actions: write
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 500M
+  LLVM_VERSION: '21'
+
+  # clang-tidy result cache (ctcache). The whole-tree Tier-1 job runs the
+  # Clang Static Analyzer over every TU -- path-sensitive and slow. ctcache
+  # keys each TU on its preprocessed source + resolved .clang-tidy config +
+  # analyzer version and, by default, stores a digest ONLY when clang-tidy
+  # emits zero diagnostics (a clean TU). A warning-emitting TU is never
+  # cached, so it re-runs and re-emits every time -- the grep-based gate
+  # below is unaffected. On a warm cache only TUs whose preprocessed output
+  # actually changed are re-analyzed.
+  CTCACHE_DIR: ${{ github.workspace }}/.ctcache
+  # Pinned commit of matus-chochlik/ctcache (audited; do not float to a tag).
+  CTCACHE_SHA: 0c7fee26e09ae8a393ed7d56164102da118ab23a
+
+  # Kept in sync with .github/workflows/ccpp.yml so compile_commands.json
+  # matches the real Ubuntu build.
+  # libayatana-appindicator3-dev: without it the SNI tray backend in
+  # MuleTrayIcon.cpp is #ifdef'd out, so neither tidy tier ever sees it.
+  # Only Boost headers are used; avoid unused MPI and GPU runtime downloads.
+  cmake_ubuntu_deps: |-
+    binutils-dev \
+    build-essential \
+    ccache \
+    cmake \
+    gettext \
+    libayatana-appindicator3-dev \
+    libboost-dev \
+    libcrypto++-dev \
+    libgd-dev \
+    libglib2.0-dev \
+    libgnutls28-dev \
+    libmaxminddb-dev \
+    libreadline-dev \
+    libupnp-dev \
+    libwxgtk3.2-dev \
+    pkg-config \
+    wx3.2-headers
+
+  cmake_config_flags: |-
+    -B build \
+    -DCMAKE_BUILD_TYPE=Debug \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=YES \
+    -DBUILD_ALC=YES \
+    -DBUILD_ALCC=YES \
+    -DBUILD_AMULECMD=YES \
+    -DBUILD_AMULEAPI=YES \
+    -DBUILD_CAS=YES \
+    -DBUILD_DAEMON=YES \
+    -DBUILD_WXCAS=YES \
+    -DBUILD_ED2K=YES \
+    -DBUILD_MONOLITHIC=YES \
+    -DBUILD_REMOTEGUI=YES \
+    -DBUILD_TESTING=YES \
+    -DBUILD_WEBSERVER=YES \
+    -DENABLE_NLS=YES \
+    -DENABLE_UPNP=YES \
+    -DENABLE_IP2COUNTRY=YES \
+    -DENABLE_ALL_EXPERIMENTAL=YES
+
+jobs:
+  # Whole-tree Tier-1 gate: the bug-oriented checks in .clang-tidy must report
+  # zero warnings anywhere under src/.
+  clang-tidy-full:
+    name: clang-tidy (whole tree, Tier-1)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: clang-tidy-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+          restore-keys: clang-tidy-ccache-
+      # Roll the ctcache forward run-to-run: save under the run id, restore the
+      # newest previous one via the shared prefix. Bump the version suffix when
+      # LLVM_VERSION or CTCACHE_SHA changes so a stale cache can't mask a shift
+      # in analyzer output or digest scheme.
+      - name: restore ctcache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CTCACHE_DIR }}
+          key: clang-tidy-ctcache-llvm${{ env.LLVM_VERSION }}-${{ env.CTCACHE_SHA }}-${{ github.run_id }}
+          restore-keys: clang-tidy-ctcache-llvm${{ env.LLVM_VERSION }}-${{ env.CTCACHE_SHA }}-
+      - name: install deps
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.cmake_ubuntu_deps }} jq
+      # Not cached: apt.llvm.org stayed fast, and its large packages change
+      # with every LLVM snapshot.
+      - name: install clang-tidy
+        run: |
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${LLVM_VERSION}
+          sudo apt-get install -y clang-tidy-${LLVM_VERSION}
+      - uses: ./.github/actions/ngtcp2
+      # Fetch the pinned ctcache wrapper. If the download fails, the next step
+      # falls back to the bare analyzer binary, so ctcache availability never
+      # becomes a gate dependency.
+      - name: fetch ctcache
+        run: |
+          mkdir -p "$HOME/ctcache"
+          if curl -fsSL "https://github.com/matus-chochlik/ctcache/archive/${CTCACHE_SHA}.tar.gz" \
+               | tar -xz --strip-components=1 -C "$HOME/ctcache"; then
+            chmod +x "$HOME/ctcache/clang-tidy"
+            echo "CTCACHE_WRAPPER=$HOME/ctcache/clang-tidy" >> "$GITHUB_ENV"
+            echo "ctcache wrapper ready: $HOME/ctcache/clang-tidy"
+          else
+            echo "::warning::ctcache fetch failed; falling back to uncached clang-tidy-${LLVM_VERSION}"
+            echo "CTCACHE_WRAPPER=clang-tidy-${LLVM_VERSION}" >> "$GITHUB_ENV"
+          fi
+      - name: create build system
+        run: cmake ${{ env.cmake_config_flags }}
+      - name: build (generate headers + compile_commands.json)
+        run: cmake --build build
+      - name: save ccache
+        uses: ./.github/actions/cache-save-newest
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: clang-tidy-ccache-${{ github.run_id }}
+      - name: clang-tidy Tier-1 over src/
+        env:
+          # The ctcache wrapper shells out to this real analyzer on a cache
+          # miss; keep it pinned to the LLVM_VERSION we validated against.
+          CTCACHE_CLANG_TIDY: clang-tidy-${{ env.LLVM_VERSION }}
+        run: |
+          # Analyze every src/ translation unit except the generated lexers
+          # and parsers, and the two subtrees that carry a Checks: '-*'
+          # .clang-tidy of their own: src/extern and src/webserver/src.
+          #
+          # Feeding those to clang-tidy only ever produced "Error: no checks
+          # enabled" and a usage dump, at the full cost of parsing the TU, and
+          # each is a permanent ctcache miss because a digest is only stored
+          # for a TU that emits nothing. If a third subtree is ever excluded
+          # the same way, add it here too.
+          mapfile -t files < <(jq -r '.[].file' build/compile_commands.json \
+            | grep -E '/src/' \
+            | grep -vE '/src/(extern|webserver/src)/' \
+            | grep -vE '/(Scanner|Parser|IPFilterScanner)\.cpp$' \
+            | sort -u)
+          echo "Analyzing ${#files[@]} translation units"
+          # Route the analyzer through the ctcache wrapper (bare binary on
+          # fetch fallback). ctcache stores a digest only for TUs that emit
+          # zero diagnostics, so warning-bearing TUs always re-run -- the grep
+          # gate below is authoritative regardless of cache state. The wrapper
+          # forwards every arg and stream verbatim; -quiet keeps clean TUs'
+          # stdout empty so they qualify for caching.
+          run-clang-tidy-${LLVM_VERSION} \
+            -clang-tidy-binary "${CTCACHE_WRAPPER}" \
+            -p build -quiet "${files[@]}" 2>&1 \
+            | tee tidy-full.log || true
+          # A header warning is reported once per including TU; keep project
+          # locations only (drop system, wxWidgets and generated sources).
+          # clang-diagnostic-* are compiler pass-throughs, not our configured
+          # checks -- the build step above is the real compile gate, and a file
+          # compiled into several targets can carry an incomplete -I set in one
+          # of them; drop those so they don't masquerade as lint findings.
+          grep -E ': (warning|error):' tidy-full.log \
+            | grep -E '/src/' \
+            | grep -vE '/wx-[0-9]|/(Scanner|Parser|IPFilterScanner)\.cpp|clang-diagnostic-' \
+            | sort -u > tidy-hits.txt || true
+          if [ -s tidy-hits.txt ]; then
+            echo "::error::clang-tidy Tier-1 reported warnings:"
+            cat tidy-hits.txt
+            exit 1
+          fi
+          echo "clang-tidy Tier-1: clean"
+      # Persist AFTER the analysis so the newly-populated clean digests are
+      # stored; if: always() so a Tier-1 failure still saves the hits computed
+      # this run. Unlike ccache (filled by the build), ctcache is filled here.
+      - name: save ctcache
+        uses: ./.github/actions/cache-save-newest
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          path: ${{ env.CTCACHE_DIR }}
+          key: clang-tidy-ctcache-llvm${{ env.LLVM_VERSION }}-${{ env.CTCACHE_SHA }}-${{ github.run_id }}
+
+  # Diff-only Tier-2 gate: the maintainability checks in .clang-tidy-new-code
+  # must not fire on any line the change touches.
+  clang-tidy-diff:
+    name: clang-tidy (changed lines, Tier-2)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: clang-tidy-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+          restore-keys: clang-tidy-ccache-
+      - name: install deps
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.cmake_ubuntu_deps }}
+      - name: install clang-tidy
+        run: |
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- ${LLVM_VERSION}
+          sudo apt-get install -y clang-tidy-${LLVM_VERSION}
+      - uses: ./.github/actions/ngtcp2
+      - name: determine diff base
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            def="${{ github.event.repository.default_branch }}"
+            git fetch --no-tags origin "+refs/heads/$def:refs/remotes/origin/$def" || true
+            base="$(git merge-base HEAD "origin/$def" 2>/dev/null || true)"
+          fi
+          # A branch cut straight from the default tip (or a missing ref) leaves
+          # base empty; fall back to the previous commit so the diff is never
+          # the whole tree.
+          if [ -z "$base" ]; then
+            base="$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)"
+          fi
+          echo "Using diff base: $base"
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: create build system
+        run: cmake ${{ env.cmake_config_flags }}
+      - name: build (generate headers + compile_commands.json)
+        run: cmake --build build
+      - name: save ccache
+        uses: ./.github/actions/cache-save-newest
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: clang-tidy-ccache-${{ github.run_id }}
+      - name: clang-tidy Tier-2 on changed lines
+        run: |
+          # src/extern is vendored: src/extern/.clang-tidy exempts it with
+          # Checks: '-*', but -config-file below overrides per-directory
+          # discovery entirely, so that exemption has no effect in this job
+          # (it does work in Tier-1, which uses discovery). Excluded here
+          # rather than filtered out of the output, so the checks are not run
+          # only to be discarded. Without this, vendoring a dependency lands a
+          # gate demanding edits to third-party sources that the provenance
+          # notes say not to touch.
+          # Generated lexer/parser output is maintained through its source grammar.
+          git diff -U0 "${{ steps.base.outputs.sha }}"...HEAD -- 'src/**' ':(exclude)src/extern/**' \
+            ':(exclude)src/Parser.cpp' ':(exclude)src/Scanner.cpp' ':(exclude)src/IPFilterScanner.cpp' \
+            | clang-tidy-diff-${LLVM_VERSION}.py \
+                -clang-tidy-binary clang-tidy-${LLVM_VERSION} \
+                -p1 -path build -config-file .clang-tidy-new-code -quiet 2>&1 \
+            | tee tidy-diff.log || true
+          # See the Tier-1 job: clang-diagnostic-* are compiler pass-throughs
+          # (the build step is the compile gate), not our configured checks.
+          grep -E ': (warning|error):' tidy-diff.log \
+            | grep -vE '/wx-[0-9]|clang-diagnostic-' \
+            | sort -u > diff-hits.txt || true
+          if [ -s diff-hits.txt ]; then
+            echo "::error::clang-tidy Tier-2 reported warnings on changed lines:"
+            cat diff-hits.txt
+            exit 1
+          fi
+          echo "clang-tidy Tier-2: clean"

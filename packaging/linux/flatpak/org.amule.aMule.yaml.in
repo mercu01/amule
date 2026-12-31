@@ -17,6 +17,26 @@ runtime-version: '${GNOME_RUNTIME_VERSION}'
 sdk: org.gnome.Sdk
 command: amule
 
+# Ship all translation .mo files inside the main app instead of
+# splitting them into a sibling <app-id>.Locale extension. Default
+# flatpak-builder behaviour (`separate-locales: true`) extracts them
+# into the extension, but the resulting layout
+# (<lang>/share/<sub-lang>/LC_MESSAGES/amule.mo) doesn't match the
+# standard libintl lookup pattern, so wxLocale can't find the
+# catalogs even when the .Locale extension is installed — the UI
+# silently runs in English regardless of LANG.
+#
+# Keeping locales in the main app makes the bundle self-sufficient
+# for both distribution channels:
+#  - the single-file .flatpak shipped from the GitHub Actions
+#    packaging workflow no longer needs a separate Locale bundle,
+#  - the Flathub-strict variant builds an app that actually loads
+#    translations without depending on the broken extension layout.
+#
+# Cost: ~8 MB added to the bundle (~30 .mo files). The Flatpak
+# spec's `separate-locales` field controls this.
+separate-locales: false
+
 # Cap module-build parallelism. flatpak-builder defaults
 # FLATPAK_BUILDER_N_JOBS to nproc inside the build sandbox; on hosts
 # with ≤ 8 GB RAM this OOM-kills wx/cryptopp/aMule mid-build because
@@ -33,7 +53,6 @@ finish-args:
   - --share=ipc
   - --socket=fallback-x11
   - --socket=wayland
-  - --device=dri
   # Full home access. aMule is a P2P client where users mark arbitrary
   # folders as shared (uploads) and pick arbitrary destinations for
   # Incoming / Temp / completed-files dirs (downloads). Restricting to
@@ -46,8 +65,6 @@ finish-args:
   # without needing --persist, and the Flatpak shares config with any
   # non-Flatpak aMule install side by side.
   - --filesystem=home
-  # MIME handler for ed2k:// links opened from a browser.
-  - --filesystem=xdg-config/mimeapps.list:ro
   # Wake-from-sleep (long-running daemon-ish behaviour).
   - --talk-name=org.freedesktop.PowerManagement.Inhibit
   # SNI (StatusNotifierItem) tray icon support. Flatpak denies all
@@ -67,7 +84,11 @@ cleanup:
   - /lib/pkgconfig
   - /lib/cmake
   - /share/man
-  - /share/doc
+  # NOTE: /share/doc intentionally NOT cleaned -- aMule's LICENSE.md
+  # installs to share/doc/amule/ (FHS-conventional, GNUInstallDirs
+  # CMAKE_INSTALL_DOCDIR). The few KB of third-party READMEs from
+  # cryptopp/boost/libupnp landing under /app/share/doc/ are
+  # negligible bundle bloat relative to losing the licence file.
   - '*.la'
   - '*.a'
 
@@ -84,6 +105,7 @@ modules:
     build-commands:
       - make -j2 shared
       - make install PREFIX=/app
+      - install -Dm644 -t /app/share/licenses/cryptopp License.txt
     # Upstream's cryptopp890.zip has filename-case collisions that
     # break flatpak-builder's extractor ("File already exists" on
     # TestVectors/Readme.txt). Fetch via git instead — same content,
@@ -114,6 +136,8 @@ modules:
       - -Dreuseaddr=ON
       - -Dipv6=ON
       - -DCMAKE_INSTALL_LIBDIR=lib
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libupnp COPYING
     sources:
       - type: archive
         url: ${LIBUPNP_TARBALL_URL}
@@ -130,6 +154,7 @@ modules:
     build-commands:
       - ./bootstrap.sh --prefix=/app --with-libraries=system
       - ./b2 -j2 install --prefix=/app
+      - install -Dm644 -t /app/share/licenses/boost LICENSE_1_0.txt
     sources:
       - type: archive
         url: ${BOOST_TARBALL_URL}
@@ -145,6 +170,12 @@ modules:
       - --without-webp
       - --without-xpm
       - --without-fontconfig
+      # The runtime has libheif and libavif, which configure would pick up;
+      # cas only reads and writes PNG and JPEG.
+      - --without-heif
+      - --without-avif
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libgd COPYING
     sources:
       - type: archive
         url: ${LIBGD_TARBALL_URL}
@@ -211,6 +242,8 @@ modules:
     make-args:
       - 'CFLAGS=-Wall -O2 -g -fPIC -Wno-error'
       - 'CXXFLAGS=-Wall -O2 -g -fPIC -Wno-error'
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libdbusmenu COPYING*
     sources:
       - type: archive
         # libdbusmenu 16.04.0 is only on launchpad.net — Debian/Ubuntu
@@ -235,6 +268,8 @@ modules:
     config-opts:
       - -DENABLE_TESTS=OFF
       - -DCMAKE_INSTALL_LIBDIR=lib
+    post-install:
+      - install -Dm644 -t /app/share/licenses/ayatana-ido COPYING*
     sources:
       - type: archive
         url: https://github.com/AyatanaIndicators/ayatana-ido/archive/refs/tags/0.10.4.tar.gz
@@ -245,6 +280,8 @@ modules:
     config-opts:
       - -DENABLE_TESTS=OFF
       - -DCMAKE_INSTALL_LIBDIR=lib
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libayatana-indicator COPYING*
     sources:
       - type: archive
         url: https://github.com/AyatanaIndicators/libayatana-indicator/archive/refs/tags/0.9.4.tar.gz
@@ -265,10 +302,15 @@ modules:
       # needed for our runtime use of the lib. Note: spelling is
       # ENABLE_GTKDOC (one word), not ENABLE_GTK_DOC.
       - -DENABLE_GTKDOC=OFF
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libayatana-appindicator COPYING*
     sources:
       - type: archive
-        url: https://github.com/AyatanaIndicators/libayatana-appindicator/archive/refs/tags/0.5.94.tar.gz
-        sha256: 884a6bc77994c0b58c961613ca4c4b974dc91aa0f804e70e92f38a542d0d0f90
+        # 0.6.0, not 0.5.94: 0.6.0 is the first release that answers the
+        # StatusNotifierItem Activate D-Bus call, which is what a host sends
+        # on left-click. Without it the tray can only ever show its menu.
+        url: https://github.com/AyatanaIndicators/libayatana-appindicator/archive/refs/tags/0.6.0.tar.gz
+        sha256: 23be92ad8eb9625ce93b23b14f82f3cf88a4970c31d48581945ddfbac0441d06
 
   # libmaxminddb — enables aMule's IP2Country feature (country flag
   # lookup in client lists / search results / transfers). The matching
@@ -283,6 +325,8 @@ modules:
     config-opts:
       - --disable-static
       - --disable-tests
+    post-install:
+      - install -Dm644 -t /app/share/licenses/libmaxminddb LICENSE NOTICE
     sources:
       - type: archive
         url: https://github.com/maxmind/libmaxminddb/releases/download/1.13.3/libmaxminddb-1.13.3.tar.gz
@@ -305,6 +349,8 @@ modules:
       - --without-libmspack
       - --without-opengl
       - --with-libcurl
+    post-install:
+      - install -Dm644 -t /app/share/licenses/wxwidgets docs/licence.txt docs/licendoc.txt docs/lgpl.txt docs/gpl.txt docs/preamble.txt
     sources:
       - type: archive
         url: ${WX_TARBALL_URL}
@@ -315,11 +361,30 @@ modules:
     config-opts:
       - -DCMAKE_BUILD_TYPE=Release
       - -DBUILD_MONOLITHIC=YES
+      # The GNOME 49 SDK ships libbfd (in /usr/lib) and bfd.h (in
+      # /usr/include), so aMule's auto-detection at cmake/bfd.cmake
+      # finds it and links against libbfd-2.46.so. The GNOME 49
+      # *Runtime* (the tree shipped to end users) does NOT ship
+      # libbfd -- it's a development library -- so the installed
+      # flatpak aborts at startup with:
+      #     amule: error while loading shared libraries:
+      #     libbfd-2.46.so: cannot open shared object file
+      # (amule-org/amule#13). Disable libbfd for the flatpak build;
+      # MuleDebug.cpp's !HAVE_BFD path still emits backtraces via
+      # backtrace() + backtrace_symbols() and shells out to
+      # addr2line for line numbers when available. The native distro
+      # packages and the AppImage continue to use libbfd normally.
+      - -DENABLE_BFD=NO
       - -DBUILD_REMOTEGUI=YES
       - -DBUILD_DAEMON=YES
       - -DBUILD_AMULECMD=YES
+      - -DBUILD_AMULEAPI=YES
       - -DBUILD_ED2K=YES
       - -DBUILD_WEBSERVER=YES
+      - -DBUILD_CAS=YES
+      - -DBUILD_WXCAS=YES
+      - -DBUILD_ALC=YES
+      - -DBUILD_ALCC=YES
       - -DENABLE_NLS=YES
       - -DENABLE_UPNP=YES
       - -DENABLE_IP2COUNTRY=YES
@@ -337,7 +402,7 @@ modules:
         # Default flatpak-builder fetch is a shallow clone, which strips
         # all tags. Without tags `git describe --tags` (called from
         # cmake/git-rev.cmake at configure time) returns empty, leaving
-        # the SVNDATE macro unset and the runtime banner showing
+        # the GITDATE macro unset and the runtime banner showing
         # "Snapshot: " with no rev. Disable the shallow optimisation so
         # tags are present and the banner reports the actual git rev.
         disable-shallow-clone: true

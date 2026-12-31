@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2003-2011 Barry Dunne (http://www.emule-project.net)
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -36,8 +36,9 @@ Any mod that changes anything within the Kademlia side will not be allowed to ad
 there client on the eMule forum..
 */
 
-#ifndef __ROUTING_ZONE__
-#define __ROUTING_ZONE__
+#ifndef ROUTINGZONE_H
+#define ROUTINGZONE_H
+#include "../utils/ContactDistribution.h"
 
 #include "Maps.h"
 #include "../utils/UInt128.h"
@@ -45,7 +46,8 @@ there client on the eMule forum..
 class CFileDataIO;
 
 ////////////////////////////////////////
-namespace Kademlia {
+namespace Kademlia
+{
 ////////////////////////////////////////
 
 class CRoutingBin;
@@ -53,62 +55,86 @@ class CContact;
 class CKadUDPKey;
 
 /**
- * The *Zone* is just a node in a binary tree of *Zone*s.
- * Each zone is either an internal node or a leaf node.
- * Internal nodes have "bin == null" and "subZones[i] != null",
- * leaf nodes have "subZones[i] == null" and "bin != null".
+ * The *Zone* is a node in a binary tree of *Zone*s, either internal or leaf. Internal nodes have
+ * "bin == null" and "subZones[i] != null"; leaf nodes have "subZones[i] == null" and "bin != null".
  *
- * All key pseudoaddresses are relative to the center (self), which
- * is considered to be 000..000
+ * All key pseudoaddresses are relative to the center (self), which counts as 000..000.
  */
 class CRoutingZone
 {
 public:
-
 	CRoutingZone();
 	~CRoutingZone();
 
-	bool	 OnBigTimer() const;
-	void	 OnSmallTimer();
+	bool OnBigTimer() const;
+	void OnSmallTimer();
 	uint32_t Consolidate();
 
-	bool	 Add(const CUInt128 &id, uint32_t ip, uint16_t port, uint16_t tport, uint8_t version, const CKadUDPKey& key, bool& ipVerified, bool update, bool fromHello);
-	bool	 AddUnfiltered(const CUInt128 &id, uint32_t ip, uint16_t port, uint16_t tport, uint8_t version, const CKadUDPKey& key, bool& ipVerified, bool update, bool fromHello);
-	bool	 Add(CContact *contact, bool& update, bool& outIpVerified);
+	bool Add(const CUInt128 &id,
+		uint32_t ip,
+		uint16_t port,
+		uint16_t tport,
+		uint8_t version,
+		const CKadUDPKey &key,
+		bool &ipVerified,
+		bool update,
+		bool fromHello);
+	bool AddUnfiltered(const CUInt128 &id,
+		uint32_t ip,
+		uint16_t port,
+		uint16_t tport,
+		uint8_t version,
+		const CKadUDPKey &key,
+		bool &ipVerified,
+		bool update,
+		bool fromHello);
+	bool Add(CContact *contact, bool &update, bool &outIpVerified);
 
-	void	 ReadFile(const wxString& specialNodesdat = "");
+	void ReadFile(const wxString &specialNodesdat = "");
 
-	bool	 VerifyContact(const CUInt128& id, uint32_t ip);
-	CContact *GetContact(const CUInt128& id) const noexcept;
+	bool VerifyContact(const CUInt128 &id, uint32_t ip);
+	CContact *GetContact(const CUInt128 &id) const noexcept;
 	CContact *GetContact(uint32_t ip, uint16_t port, bool tcpPort) const noexcept;
 	CContact *GetRandomContact(uint32_t maxType, uint32_t minKadVersion) const;
 	uint32_t GetNumContacts() const noexcept;
-	void	 GetNumContacts(uint32_t& nInOutContacts, uint32_t& nInOutFilteredContacts, uint8_t minVersion) const noexcept;
+	ContactDistribution GetContactDistribution() const;
+	void GetNumContacts(uint32_t &nInOutContacts,
+		uint32_t &nInOutFilteredContacts,
+		uint8_t minVersion) const noexcept;
 
-	// Check if we know a contact with the same IP or ID but not matching IP/ID and other limitations, similar checks like when adding a node to the table except allowing duplicates
-	bool	IsAcceptableContact(const CContact *toCheck) const;
+	// Check if we know a contact with the same IP or ID but not matching IP/ID and other limitations,
+	// similar checks like when adding a node to the table except allowing duplicates
+	bool IsAcceptableContact(const CContact *toCheck) const;
 
 	// Returns a list of all contacts in all leafs of this zone.
-	void	 GetAllEntries(ContactList *result, bool emptyFirst = true) const;
+	void GetAllEntries(ContactList *result, bool emptyFirst = true) const;
 
 	// Returns the *maxRequired* tokens that are closest to the target within this zone's subtree.
-	void	 GetClosestTo(uint32_t maxType, const CUInt128& target, const CUInt128& distance, uint32_t maxRequired, ContactMap *result, bool emptyFirst = true, bool setInUse = false) const;
+	void GetClosestTo(uint32_t maxType,
+		const CUInt128 &target,
+		const CUInt128 &distance,
+		uint32_t maxRequired,
+		ContactMap *result,
+		bool emptyFirst = true,
+		bool setInUse = false) const;
 
 	// Ideally: Returns all contacts that are in buckets of common range between us and the asker.
 	// In practice: returns the contacts from the top (2^{logBase+1}) buckets.
 	uint32_t GetBootstrapContacts(ContactList *results, uint32_t maxRequired) const;
 
 	uint32_t EstimateCount() const;
-	bool	 HasOnlyLANNodes() const noexcept;
+	bool HasOnlyLANNodes() const noexcept;
 
-	time_t	 m_nextBigTimer;
-	time_t	 m_nextSmallTimer;
+	time_t m_nextBigTimer;
+	time_t m_nextSmallTimer;
 
 private:
-
-	CRoutingZone(CRoutingZone *super_zone, int level, const CUInt128& zone_index) { Init(super_zone, level, zone_index); }
-	void Init(CRoutingZone *super_zone, int level, const CUInt128& zone_index);
-	void ReadBootstrapNodesDat(CFileDataIO& file);
+	CRoutingZone(CRoutingZone *super_zone, int level, const CUInt128 &zone_index)
+	{
+		Init(super_zone, level, zone_index);
+	}
+	void Init(CRoutingZone *super_zone, int level, const CUInt128 &zone_index);
+	void ReadBootstrapNodesDat(CFileDataIO &file);
 #if 0
 	void WriteBootstrapFile();
 #endif
@@ -136,16 +162,15 @@ private:
 	void SetAllContactsVerified();
 
 	/**
-	 * Generates a new TokenBin for this zone. Used when the current zone is becoming a leaf zone.
-	 * Must be deleted by caller
+	 * Generates a new TokenBin for this zone, used when it is becoming a leaf zone. The caller
+	 * must delete it.
 	 */
 	CRoutingZone *GenSubZone(unsigned side);
 
 	/**
-	 * Zone pair is an array of two. Either both entries are null, which
-	 * means that *this* is a leaf zone, or both are non-null which means
-	 * that *this* has been split into equally sized finer zones.
-	 * The zone with index 0 is the one closer to our *self* token.
+	 * Zone pair, an array of two. Either both entries are null, meaning *this* is a leaf zone,
+	 * or both are non-null, meaning *this* has been split into equally sized finer zones. Index
+	 * 0 is the one closer to our *self* token.
 	 */
 	CRoutingZone *m_subZones[2];
 	CRoutingZone *m_superZone;
@@ -154,15 +179,14 @@ private:
 	static CUInt128 me;
 
 	/**
-	 * The level indicates what size chunk of the address space
-	 * this zone is representing. Level 0 is the whole space,
-	 * level 1 is 1/2 of the space, level 2 is 1/4, etc.
+	 * How large a chunk of the address space this zone represents. Level 0 is the whole space,
+	 * level 1 is 1/2, level 2 is 1/4, and so on.
 	 */
 	uint32_t m_level;
 
 	/**
-	 * This is the distance in number of zones from the zone at this level
-	 * that contains the center of the system; distance is wrt the XOR metric.
+	 * Distance, in number of zones, from the zone at this level holding the center of the
+	 * system. Distance is with respect to the XOR metric.
 	 */
 	CUInt128 m_zoneIndex;
 
@@ -170,7 +194,7 @@ private:
 	CRoutingBin *m_bin;
 };
 
-} // End namespace
+} // namespace Kademlia
 
-#endif // __ROUTING_ZONE__
+#endif // ROUTINGZONE_H
 // File_checked_for_headers

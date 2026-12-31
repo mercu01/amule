@@ -1,0 +1,57 @@
+//
+// This file is part of the aMule Project.
+//
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
+//
+
+#include "ECMemSocket.h"
+
+#include "ECCodes.h" // Needed for EC_FLAG_*
+
+CECMemSocket::CECMemSocket()
+: CECSocket(false)
+{
+	// Lock the canonical wire format the cache assumes its consumers can decode: UTF-8 numbers
+	// + sentinel-extended children count, no zlib. Every modern client advertises both
+	// capability flags, so the cached bytes are reusable whichever connection writes them out.
+	// Per-connection compression is layered on separately by the real socket's WriteBuffer at
+	// send time.
+	m_my_flags |= EC_FLAG_UTF8_NUMBERS | EC_FLAG_LARGE_TAG_COUNT;
+	SetTxFlags(m_my_flags);
+}
+
+uint32 CECMemSocket::InternalWrite(const void *ptr, uint32 len)
+{
+	const unsigned char *p = static_cast<const unsigned char *>(ptr);
+	m_bytes.insert(m_bytes.end(), p, p + len);
+	return len;
+}
+
+std::vector<unsigned char> CECMemSocket::SerializeTag(const CECTag &tag)
+{
+	CECMemSocket mem;
+	// Walk the tag into the per-instance buffer chain. Serialize emits name + type + length +
+	// body + nested children -- a self-contained blob that can be re-inserted as a child of any
+	// later response by writing the bytes through a real connection's WriteBuffer.
+	tag.Serialize(mem);
+	// Tag serialization does not zlib-encode, EC_FLAG_ZLIB being kept out of m_tx_flags, so
+	// FlushBuffers has no trailing deflate state to flush -- but it does cycle the in-flight
+	// CQueuedData into m_output_queue, which is what we drain next.
+	mem.FlushBuffers();
+	mem.OnOutput(); // drains m_output_queue → InternalWrite → m_bytes
+	return mem.TakeBytes();
+}

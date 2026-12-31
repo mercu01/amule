@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -30,36 +30,63 @@
 #include "ECSocket.h"
 
 /*! \class CECMuleSocket
- *
- * \brief Socket handler for External Communications (EC)
+ *  \brief Socket handler for External Communications (EC)
  */
 
-class CECMuleSocket : public CECSocket,  public CLibSocket {
+class CECMuleSocket : public CECSocket, public CLibSocket
+{
 public:
 	CECMuleSocket(bool use_events);
 	virtual ~CECMuleSocket();
 
-	bool ConnectSocket(class amuleIPV4Address& address);
+	bool ConnectSocket(class amuleIPV4Address &address);
 
-	virtual void OnConnect()	{}					// This is overwritten in RemoteConnect
-	virtual void OnConnect(int)	{ OnConnect(); }	// This is called from LibSocketAsio
-	virtual void OnSend(int)	{ OnOutput(); }
-	virtual void OnReceive(int)	{ OnInput(); }
+	virtual void OnConnect() {}                  // This is overwritten in RemoteConnect
+	virtual void OnConnect(int) { OnConnect(); } // This is called from LibSocketAsio
+	virtual void OnSend(int) { OnOutput(); }
+	virtual void OnReceive(int) { OnInput(); }
+	// CLibSocket::OnLost(int) fires from the Asio reactor when the peer FIN reaches our kernel
+	// (HandleRead returning bytes=0 or an EOF error_code). Forward to the EC-layer
+	// CECSocket::OnLost() virtual so CRemoteConnect / CECServerSocket overrides actually run --
+	// without this the empty CLibSocket::OnLost(int){} default would swallow the notification
+	// and the UI would stay "connected" after the connection died at the TCP layer.
+	//
+	// The cast to CECSocket* forces virtual dispatch through the EC vtable, so an instance of
+	// CRemoteConnect / CECServerSocket reaches its override. A qualified `CECSocket::OnLost()`
+	// call would bypass virtual dispatch and only run the empty base.
+	virtual void OnLost(int) { static_cast<CECSocket *>(this)->OnLost(); }
+
+	// Apply the EC-tuned socket options: TCP keepalive (idle=30s / probe=10s / count=3, so ~60s
+	// half-open detection) and TCP_NODELAY. Called automatically from InternalConnect after a
+	// successful client-side connect; subclasses that take over OnConnect (CRemoteConnect) and
+	// the server-side accept path (ExternalConn.cpp::OnAccept on amuled) call it explicitly, so
+	// both ends of every EC connection get the same treatment -- Nagle only stalls if it is
+	// still on at the sending end.
+	void ApplyEcSocketOptions();
 
 private:
 	bool InternalConnect(uint32_t ip, uint16_t port, bool wait);
 
 	int InternalGetLastError();
 
-	bool InternalWaitOnConnect(long secs = -1, long msecs = 0) { return CLibSocket::WaitOnConnect(secs,msecs); };
-	bool InternalWaitForWrite(long secs = -1, long msecs = 0) { return CLibSocket::WaitForWrite(secs,msecs); };
-	bool InternalWaitForRead(long secs = -1, long msecs = 0) { return CLibSocket::WaitForRead(secs,msecs); };
+	bool InternalWaitOnConnect(long secs = -1, long msecs = 0)
+	{
+		return CLibSocket::WaitOnConnect(secs, msecs);
+	};
+	bool InternalWaitForWrite(long secs = -1, long msecs = 0)
+	{
+		return CLibSocket::WaitForWrite(secs, msecs);
+	};
+	bool InternalWaitForRead(long secs = -1, long msecs = 0)
+	{
+		return CLibSocket::WaitForRead(secs, msecs);
+	};
 
 	bool InternalError() { return CLibSocket::LastError() != 0; }
 	void InternalClose() { CLibSocket::Close(); }
 
-	uint32 InternalRead(void* ptr, uint32 len)			{ return CLibSocket::Read(ptr, len); };
-	uint32 InternalWrite(const void* ptr, uint32 len)	{ return CLibSocket::Write(ptr, len); };
+	uint32 InternalRead(void *ptr, uint32 len) { return CLibSocket::Read(ptr, len); };
+	uint32 InternalWrite(const void *ptr, uint32 len) { return CLibSocket::Write(ptr, len); };
 
 	bool InternalIsConnected() { return CLibSocket::IsConnected(); }
 	void InternalDestroy() { CLibSocket::Destroy(); }

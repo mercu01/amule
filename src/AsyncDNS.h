@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -35,7 +35,8 @@
 
 class wxEvtHandler;
 
-enum DnsSolveType {
+enum DnsSolveType
+{
 	DNS_UDP,
 	DNS_SOURCE,
 	DNS_SERVER_CONNECT
@@ -43,20 +44,19 @@ enum DnsSolveType {
 
 // Time between DNS solving the same address
 // 30 minutes * 60 s/m * 1000 ms/s
-#define DNS_SOLVE_TIME 30*60*1000
-
+#define DNS_SOLVE_TIME 30 * 60 * 1000
 
 class CAsyncDNS : public wxThread
 {
 public:
-	CAsyncDNS(const wxString& ipName, DnsSolveType type, wxEvtHandler* handler, void* socket = NULL);
+	CAsyncDNS(const wxString &ipName, DnsSolveType type, wxEvtHandler *handler, void *socket = NULL);
 	virtual ExitCode Entry();
 
 private:
 	DnsSolveType m_type;
 	wxString m_ipName;
-	void* m_socket;
-	wxEvtHandler* m_handler;
+	void *m_socket;
+	wxEvtHandler *m_handler;
 };
 
 #endif // ASYNCDNS_H

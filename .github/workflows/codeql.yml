@@ -14,18 +14,26 @@ name: "CodeQL Advanced"
 on:
   push:
     branches: [ "master" ]
-  pull_request:
-    branches: [ "master" ]
+  # pull_request trigger intentionally omitted: a merged PR is just a push to
+  # master, so the push trigger above already covers it.
+  # Note: without a pull_request trigger, GitHub will not post a "Code scanning"
+  # status check on open PRs. If branch protection rules require that check,
+  # re-add the pull_request trigger.
   schedule:
     - cron: "30 21 * * 4"
 
 env:
   # The minus sign removes the trailing new line in the last line
+  # libayatana-appindicator3-dev: without it the SNI tray backend in
+  # MuleTrayIcon.cpp is #ifdef'd out and is never analysed.
+  # Only Boost headers are used; avoid unused MPI and GPU runtime downloads.
   cmake_ubuntu_deps: |-
+    binutils-dev \
     build-essential \
     cmake \
     gettext \
-    libboost-all-dev \
+    libayatana-appindicator3-dev \
+    libboost-dev \
     libcrypto++-dev \
     libgd-dev \
     libglib2.0-dev \
@@ -64,7 +72,7 @@ jobs:
     #   - https://gh.io/supported-runners-and-hardware-resources
     #   - https://gh.io/using-larger-runners (GitHub.com only)
     # Consider using larger runners or machines with greater resources for possible analysis time improvements.
-    runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
+    runs-on: ${{ (matrix.language == 'swift' && 'macos-26') || 'ubuntu-24.04' }}
     permissions:
       # required for all workflows
       security-events: write
@@ -85,8 +93,9 @@ jobs:
           - language: c-cpp
             # build-mode: autobuild
             build-mode: manual
-          - language: java-kotlin
-            build-mode: none # This mode only analyzes Java. Set this to 'autobuild' or 'manual' to analyze Kotlin too.
+          # java-kotlin was dropped: the tree's last Java file, the generated
+          # ECCodes.java, went with the committed EC headers, so the analysis
+          # had nothing left to scan and failed on every run.
           - language: python
             build-mode: none
           #- language: ruby
@@ -102,7 +111,7 @@ jobs:
           # your codebase is analyzed, see https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Add any setup steps before running the `github/codeql-action/init` action.
       # This includes steps like installing compilers or runtimes (`actions/setup-node`
@@ -110,12 +119,22 @@ jobs:
       # - name: Setup runtime (example)
       #   uses: actions/setup-example@v1
 
+      # Before init, so the CodeQL tracer does not watch apt.
+      - name: install deps
+        if: matrix.build-mode == 'manual'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ env.cmake_ubuntu_deps }}
+
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          # A cache from the same sources did not make the C++ extraction
+          # faster, and it took 1-3 GB of the Actions cache.
+          trap-caching: false
           # If you wish to specify custom queries, you can do so here or in a config file.
           # By default, queries listed here will override any specified in a config file.
           # Prefix the list here with "+" to use these queries and those in the config file.
@@ -140,8 +159,6 @@ jobs:
           # echo '  make release'
           # exit 1
 
-          sudo apt-get update
-          sudo apt-get install -y ${{ env.cmake_ubuntu_deps }}
           cmake \
             ${{ env.cmake_common_config_flags }} \
             ${{ env.cmake_ubuntu_config_flags }}

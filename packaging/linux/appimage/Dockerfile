@@ -9,12 +9,19 @@ ARG WX_VERSION
 ARG WX_SHA256
 ARG LINUXDEPLOY_VERSION
 ARG LINUXDEPLOY_GTK_SHA
+ARG LIBUPNP_VERSION
+ARG LIBUPNP_TARBALL_URL
+ARG LIBUPNP_SHA256
+ARG APPINDICATOR_VERSION
+ARG APPINDICATOR_TARBALL_URL
+ARG APPINDICATOR_SHA256
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TZ=Etc/UTC
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
+        ccache \
         cmake \
         ninja-build \
         pkg-config \
@@ -39,24 +46,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         # redistribution; users drop it in ~/.aMule/.
         libmaxminddb-dev \
         libreadline-dev \
-        libupnp-dev \
+        # libupnp-dev intentionally omitted: Ubuntu 22.04 only ships the
+        # ancient 1.8.x line. The pinned 22.x is built from source below.
         # libcurl: backend for wxWebRequest, which aMule's HTTP path requires.
         libcurl4-openssl-dev \
         # GTK3 dev headers (linker target for wx) + Wayland/X11 client headers
         libgtk-3-dev \
         libwayland-dev \
-        # libayatana-appindicator3: enables the StatusNotifierItem (SNI)
-        # tray-icon backend in MuleTrayIcon. Without it the tray falls
+        # Build deps for libayatana-appindicator, which is built from source
+        # below rather than taken from the archive -- see the RUN block for
+        # why. The library itself enables the StatusNotifierItem (SNI)
+        # tray-icon backend in MuleTrayIcon; without it the tray falls
         # back to wxTaskBarIcon → legacy GtkStatusIcon, which GNOME
         # dropped in 3.26 and wlroots compositors never implemented.
         # Ubuntu's GNOME Shell extension renders both, but Fedora /
         # vanilla GNOME / Sway need the SNI path to see the icon at all.
-        libayatana-appindicator3-dev \
+        libayatana-indicator3-dev \
+        libdbusmenu-gtk3-dev \
+        # g-ir-scanner. appindicator calls find_package(GObjectIntrospection
+        # REQUIRED) but the find module does not fail configure when the
+        # scanner is missing -- it leaves INTROSPECTION_SCANNER empty and the
+        # .gir rule then runs its own first argument as the command, failing
+        # with "app-indicator.c: not found" at build time instead.
+        libgirepository1.0-dev \
         # AppImage runtime / linuxdeploy-plugin-gtk deps
         libglib2.0-bin \
         libgdk-pixbuf-2.0-0 \
         librsvg2-common \
         gtk-update-icon-cache \
+        hicolor-icon-theme \
         desktop-file-utils \
         # zsync delta-update tool used by appimagetool
         zsync \
@@ -66,6 +84,46 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         squashfs-tools \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# GitHub release downloads now and then fail with a 5xx; retry them.
+RUN printf 'tries = 4\nwaitretry = 10\nretry_on_http_error = 408,429,500,502,503,504\n' > /etc/wgetrc-retry
+ENV WGETRC=/etc/wgetrc-retry
+
+# libupnp / pupnp from source: Ubuntu 22.04 only packages the ancient 1.8.x
+# line, so build the pinned 22.x (shared, so linuxdeploy bundles the .so into
+# the AppImage). pupnp 22.x is CMake-only. CMAKE_INSTALL_LIBDIR=lib keeps
+# libupnp.pc / .so / the UPNP CMake config out of lib64 where pkg-config, cmake
+# and ldconfig wouldn't find them.
+# libayatana-appindicator from source: 22.04 ships 0.5.90, and only 0.6.0
+# answers the StatusNotifierItem Activate D-Bus method, which is what a host
+# sends on left-click. On anything older the tray icon can only open its menu,
+# so left-click and right-click do the same thing (discussion #1115). Shared,
+# so linuxdeploy bundles the .so into the AppImage. Its own dependencies
+# (ayatana-indicator3 >= 0.8.4, dbusmenu-gtk3, GTK >= 3.24) are satisfied by
+# the archive packages installed above, so nothing else needs building.
+RUN wget -qO /tmp/appindicator.tar.gz "${APPINDICATOR_TARBALL_URL}" \
+    && echo "${APPINDICATOR_SHA256}  /tmp/appindicator.tar.gz" | sha256sum -c - \
+    && mkdir -p /tmp/appindicator && tar -xf /tmp/appindicator.tar.gz -C /tmp/appindicator --strip-components=1 \
+    && cmake -S /tmp/appindicator -B /tmp/appindicator/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DFLAVOUR_GTK3=ON -DENABLE_BINDINGS_MONO=OFF -DENABLE_BINDINGS_VALA=OFF \
+        -DENABLE_TESTS=OFF -DENABLE_GTKDOC=OFF \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/appindicator/build && cmake --install /tmp/appindicator/build \
+    && install -Dm644 -t /usr/local/share/licenses/libayatana-appindicator /tmp/appindicator/COPYING* \
+    && ldconfig \
+    && rm -rf /tmp/appindicator /tmp/appindicator.tar.gz
+
+RUN wget -qO /tmp/libupnp.tar.gz "${LIBUPNP_TARBALL_URL}" \
+    && echo "${LIBUPNP_SHA256}  /tmp/libupnp.tar.gz" | sha256sum -c - \
+    && mkdir -p /tmp/libupnp && tar -xf /tmp/libupnp.tar.gz -C /tmp/libupnp --strip-components=1 \
+    && cmake -S /tmp/libupnp -B /tmp/libupnp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DUPNP_BUILD_SHARED=ON -DUPNP_BUILD_STATIC=OFF \
+        -DUPNP_BUILD_SAMPLES=OFF -DUPNP_BUILD_TESTS=OFF -Dreuseaddr=ON -Dipv6=ON \
+        -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/libupnp/build && cmake --install /tmp/libupnp/build \
+    && install -Dm644 -t /usr/local/share/licenses/libupnp /tmp/libupnp/COPYING \
+    && ldconfig \
+    && rm -rf /tmp/libupnp /tmp/libupnp.tar.gz
 
 # wxWidgets from source. --disable-shared so wx links statically into
 # aMule, sidestepping the wxGTK-SONAME-mismatch problem AppImage users
@@ -95,6 +153,8 @@ RUN wget -q "https://github.com/wxWidgets/wxWidgets/releases/download/v${WX_VERS
         --with-libcurl \
     && make -j"$(nproc)" \
     && make install \
+    && install -Dm644 -t /usr/local/share/licenses/wxwidgets \
+        docs/licence.txt docs/licendoc.txt docs/lgpl.txt docs/gpl.txt docs/preamble.txt \
     && cd / \
     && rm -rf /opt/wxwidgets
 

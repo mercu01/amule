@@ -1,10 +1,60 @@
 set (LIBS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libs")
+# Build-tree twin of LIBS_INCLUDE_DIR. ECCodes.h / ECTagTypes.h are generated
+# from their .abstract sources into libs/ec/cpp under the build tree and exist
+# nowhere else, so anything spelling the include as <ec/cpp/ECCodes.h> needs
+# this path alongside the source-tree one. Always add the two together.
+set (LIBS_BINARY_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/libs")
 set (INCLUDE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set (SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set (EC_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/libs/ec/cpp")
 
-# Embed every PNG under src/icons/ as a static byte-array table in a
-# generated C TU (see src/icons/embed_icons.py for the format).
+# Promote deprecation warnings to errors for our own source targets.
+# Applied here (not via CMAKE_CXX_FLAGS) so config-phase
+# check_include_file_cxx / find_package probes aren't affected: those
+# probes compile stubs against third-party headers (cryptopp, wx,
+# boost) that legitimately emit deprecation warnings; -Werror on
+# those would make cryptopp discovery fail at configure time.
+#
+# GCC and Clang are covered:
+#   -Wdeprecated-declarations  -> users of a [[deprecated]] API
+#   -Wdeprecated-copy          -> P0806 implicit copy special member
+#                                 when the class provides another one
+#   -Wdeprecated               -> broad umbrella (C++17 constexpr
+#                                 static-member redecl, throw() spec)
+#
+# -Wdeprecated-copy is a C++-only concept (copy special members), so it's
+# gated to COMPILE_LANGUAGE:CXX; passing it to the C compiler just produces
+# "not valid for C" noise on every C translation unit.
+#
+# The pragma-wraps landed in #341 keep cryptopp and vendored wx quiet
+# under -isystem-less discovery; without those wraps this gate would
+# fire on ~230 cryptopp header hits on macOS.
+add_compile_options (
+	-Wdeprecated
+	-Wdeprecated-declarations
+	-Werror=deprecated
+	-Werror=deprecated-declarations
+	$<$<COMPILE_LANGUAGE:CXX>:-Wdeprecated-copy>
+	$<$<COMPILE_LANGUAGE:CXX>:-Werror=deprecated-copy>
+)
+
+# Clang-only: promote -Winconsistent-missing-override to an error so a class
+# that marks some of its virtual overrides `override` but not others fails the
+# build at the PR that introduces the mismatch -- instead of emitting hundreds
+# of warnings across every TU that includes the header (a single header,
+# amule.h, produced 800+; issue #488). GCC has no equivalent for the
+# "some marked, some not" case (only the whole-tree -Wsuggest-override), so this
+# is gated to Clang/AppleClang; the Clang-based CI jobs (macOS, mingw-w64) catch
+# any regression. The warning is on by default under Clang, so only the
+# promotion to error is needed here.
+add_compile_options (
+	# $<OR:...> because a list of IDs in one $<CXX_COMPILER_ID:...> needs CMake 3.15.
+	$<$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:-Werror=inconsistent-missing-override>
+)
+
+# Embed every PNG under src/icons/ (plus each icon's optional
+# same-name SVG twin) as a static byte-array table in a generated
+# C TU (see src/icons/embed_icons.py for the format).
 # CamuleArtProvider then exposes the entries to wxArtProvider at
 # runtime — there's no longer any compile-time #include of icon
 # source data, which is why this PR also deletes the entire
@@ -18,8 +68,9 @@ set (EC_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/libs/ec/cpp")
 # was taken.
 find_package (Python3 COMPONENTS Interpreter)
 if (Python3_FOUND)
-	file (GLOB_RECURSE AMULE_ICON_PNGS CONFIGURE_DEPENDS
-		${CMAKE_CURRENT_SOURCE_DIR}/icons/*.png)
+	file (GLOB_RECURSE AMULE_ICON_FILES CONFIGURE_DEPENDS
+		${CMAKE_CURRENT_SOURCE_DIR}/icons/*.png
+		${CMAKE_CURRENT_SOURCE_DIR}/icons/*.svg)
 	add_custom_command (
 		OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/icons/icon_data.c
 		COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/icons
@@ -28,7 +79,7 @@ if (Python3_FOUND)
 			${CMAKE_CURRENT_BINARY_DIR}/icons/icon_data.c
 		DEPENDS
 			${CMAKE_CURRENT_SOURCE_DIR}/icons/embed_icons.py
-			${AMULE_ICON_PNGS}
+			${AMULE_ICON_FILES}
 		WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/icons
 		COMMENT "Embedding ${CMAKE_CURRENT_SOURCE_DIR}/icons -> icon_data.c"
 	)
@@ -43,12 +94,20 @@ add_custom_command (
 	OUTPUT ${EC_INCLUDE_DIR}/ECCodes.h
 	COMMAND ${CMAKE_COMMAND} -DHEADER_FILE="${CMAKE_CURRENT_BINARY_DIR}/libs/ec/cpp/ECCodes.h" -P ${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/CMakeLists.txt
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts"
+	DEPENDS
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/ECCodes.abstract
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/License.abstract
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/CMakeLists.txt
 )
 
 add_custom_command (
 	OUTPUT ${EC_INCLUDE_DIR}/ECTagTypes.h
 	COMMAND ${CMAKE_COMMAND} -DHEADER_FILE="${CMAKE_CURRENT_BINARY_DIR}/libs/ec/cpp/ECTagTypes.h" -P ${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/CMakeLists.txt
 	WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts"
+	DEPENDS
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/ECTagTypes.abstract
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/License.abstract
+		${CMAKE_CURRENT_SOURCE_DIR}/libs/ec/abstracts/CMakeLists.txt
 )
 
 if (Python3_FOUND)
@@ -67,6 +126,16 @@ endif()
 
 if (BUILD_WEBSERVER)
 	add_subdirectory (webserver)
+endif()
+
+# Pure-logic primitives (JWT / ETag / route patterns / JSON writer)
+# that the upcoming amuleapi binary and its unit tests link against.
+# Built unconditionally — no transitive cost for builds that don't
+# consume it (static lib, zero runtime overhead).
+add_subdirectory (libwebcommon)
+
+if (BUILD_AMULEAPI)
+	add_subdirectory (webapi)
 endif()
 
 if (INSTALL_SKINS)
@@ -97,6 +166,7 @@ if (BUILD_AMULECMD)
 		LoggerConsole.cpp
 		NetworkFunctions.cpp
 		OtherFunctions.cpp
+		SearchProgressReport.cpp
 		TextClient.cpp
 	)
 
@@ -137,6 +207,33 @@ if (BUILD_AMULECMD)
 	)
 endif (BUILD_AMULECMD)
 
+if (APPLE)
+	# Info.plist fragments shared by the aMule and aMuleGUI bundles, which
+	# advertise the same URL schemes and document types. Set at file scope
+	# so a remote-GUI-only configure (BUILD_MONOLITHIC=NO) still has them.
+	#
+	# aMule did not define the .emulecollection format, so the type is
+	# *imported* rather than exported.
+	#
+	# The document type still ranks Default, not Alternate. Alternate reads
+	# like the honest choice for a format we did not create, but it means
+	# "secondary viewer": LaunchServices then binds no default application,
+	# and while `open file.emulecollection` and Finder's Open With both
+	# resolve aMule as the only candidate, a plain double-click does
+	# nothing at all. Default is the rank for "did not create the format
+	# but is its default opener", which is exactly our case.
+	#
+	# Declaring the type is what puts aMule in Finder's "Open With" list.
+	# Making it the default is the user's call there - unlike URL schemes,
+	# which have no Finder UI and so need LSSetDefaultHandlerForURLScheme.
+	set (AMULE_PLIST_URL_TYPES
+		"[{\"CFBundleURLName\": \"eD2k URL\", \"CFBundleURLSchemes\": [\"ed2k\"]}, {\"CFBundleURLName\": \"Magnet URL\", \"CFBundleURLSchemes\": [\"magnet\"]}]")
+	set (AMULE_PLIST_IMPORTED_TYPES
+		"[{\"UTTypeIdentifier\": \"org.amule.emulecollection\", \"UTTypeDescription\": \"eMule Collection\", \"UTTypeConformsTo\": [\"public.data\"], \"UTTypeTagSpecification\": {\"public.filename-extension\": [\"emulecollection\"], \"public.mime-type\": [\"application/x-emule-collection\"]}}]")
+	set (AMULE_PLIST_DOCUMENT_TYPES
+		"[{\"CFBundleTypeName\": \"eMule Collection\", \"CFBundleTypeRole\": \"Viewer\", \"LSHandlerRank\": \"Default\", \"CFBundleTypeExtensions\": [\"emulecollection\"], \"LSItemContentTypes\": [\"org.amule.emulecollection\"], \"CFBundleTypeIconFile\": \"amule.icns\"}]")
+endif()
+
 if (BUILD_DAEMON)
 	add_executable (amuled
 		${CORE_SOURCES}
@@ -148,6 +245,15 @@ if (BUILD_DAEMON)
 		target_sources (amuled
 			PRIVATE ${CMAKE_BINARY_DIR}/version.rc
 		)
+	endif()
+
+	if (ENABLE_UTP)
+		target_link_libraries (amuled PRIVATE Utp::Utp)
+		target_compile_definitions (amuled PRIVATE AMULE_UTP_TRANSPORT)
+	endif()
+	if (ENABLE_QUIC)
+		target_link_libraries (amuled PRIVATE Quic::Ngtcp2)
+		target_compile_definitions (amuled PRIVATE AMULE_QUIC_TRANSPORT)
 	endif()
 
 	target_compile_definitions (amuled
@@ -174,6 +280,8 @@ if (BUILD_DAEMON)
 		# glib include path too.
 		target_include_directories (amuled PRIVATE ${GLIB_INCLUDE_DIRS})
 		target_link_libraries (amuled PRIVATE ${GLIB_LIBRARIES})
+		# GDBus for the Flatpak Background portal (AutostartManager).
+		target_compile_definitions (amuled PRIVATE HAVE_GIO)
 	endif()
 
 	if (HAVE_BFD)
@@ -185,6 +293,20 @@ if (BUILD_DAEMON)
 	if (WIN32)
 		target_link_libraries (amuled
 			PRIVATE shlwapi.lib
+			PRIVATE mpr
+		)
+	endif()
+
+	if (APPLE)
+		# ProtocolHandlerManager_mac.mm calls
+		# LSCopyDefaultHandlerForURLScheme /
+		# LSSetDefaultHandlerForURLScheme from ApplicationServices.
+		# amuled links them too: its --configure-protocols goes through
+		# the same file, and from inside aMule.app it registers that
+		# bundle. Only an amuled outside any bundle has nothing to register.
+		target_link_libraries (amuled
+			PRIVATE "-framework ApplicationServices"
+			PRIVATE "-framework Foundation"
 		)
 	endif()
 
@@ -233,15 +355,26 @@ if (BUILD_MONOLITHIC)
 		${CORE_SOURCES}
 		${GUI_SOURCES}
 		CaptchaDialog.cpp
-		CaptchaGenerator.cpp
 		PartFileConvert.cpp
 		PartFileConvertDlg.cpp
+		# Not in GUI_SOURCES: amulegui shares that list; startup and
+		# shutdown stages report local work only the monolithic build does.
+		SplashScreen.cpp
 	)
 
 	if (WIN32)
 		target_sources (amule
 			PRIVATE ${CMAKE_BINARY_DIR}/version.rc ${CMAKE_SOURCE_DIR}/amule.rc
 		)
+	endif()
+
+	if (ENABLE_UTP)
+		target_link_libraries (amule PRIVATE Utp::Utp)
+		target_compile_definitions (amule PRIVATE AMULE_UTP_TRANSPORT)
+	endif()
+	if (ENABLE_QUIC)
+		target_link_libraries (amule PRIVATE Quic::Ngtcp2)
+		target_compile_definitions (amule PRIVATE AMULE_QUIC_TRANSPORT)
 	endif()
 
 	target_link_libraries (amule
@@ -267,6 +400,8 @@ if (BUILD_MONOLITHIC)
 		# AppIndicator backend isn't compiled in.
 		target_include_directories (amule PRIVATE ${GLIB_INCLUDE_DIRS})
 		target_link_libraries (amule PRIVATE ${GLIB_LIBRARIES})
+		# GDBus for the Flatpak Background portal (AutostartManager).
+		target_compile_definitions (amule PRIVATE HAVE_GIO)
 	endif()
 
 	if (WITH_LIBAYATANA_APPINDICATOR)
@@ -278,6 +413,7 @@ if (BUILD_MONOLITHIC)
 	if (WIN32)
 		target_link_libraries (amule
 			PRIVATE shlwapi.lib
+			PRIVATE mpr
 		)
 
 		set_target_properties (amule PROPERTIES
@@ -298,8 +434,10 @@ if (BUILD_MONOLITHIC)
 		)
 
 		set (AMULE_ICNS "${CMAKE_SOURCE_DIR}/platforms/MacOSX/amule.icns")
-		target_sources (amule PRIVATE ${AMULE_ICNS})
-		set_source_files_properties (${AMULE_ICNS} PROPERTIES
+		target_sources (amule PRIVATE ${AMULE_ICNS} "${CMAKE_SOURCE_DIR}/LICENSE.md"
+			"${CMAKE_SOURCE_DIR}/docs/THIRDPARTY.md")
+		set_source_files_properties (${AMULE_ICNS} "${CMAKE_SOURCE_DIR}/LICENSE.md"
+			"${CMAKE_SOURCE_DIR}/docs/THIRDPARTY.md" PROPERTIES
 			MACOSX_PACKAGE_LOCATION "Resources"
 		)
 
@@ -330,6 +468,46 @@ if (BUILD_MONOLITHIC)
 			VERBATIM
 		)
 
+		# Shown in the macOS 15+ Local Network prompt. UPnP discovery and LAN
+		# peers need that permission.
+		add_custom_command (TARGET amule POST_BUILD
+			COMMAND /usr/bin/plutil -replace NSLocalNetworkUsageDescription
+				-string "aMule uses your local network to open its ports on your router (UPnP) and to exchange files with computers on your network."
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Info.plist"
+			COMMENT "Declaring aMule.app's local network use"
+			VERBATIM
+		)
+
+		# Declare aMule as a candidate handler for ed2k:// and magnet:
+		# URLs so LaunchServices considers the bundle eligible.
+		# Making aMule the *default* is a separate step
+		# (LSSetDefaultHandlerForURLScheme via ProtocolHandlerManager);
+		# this only advertises the capability. Without this key, calling
+		# LSSetDefault… from ProtocolHandlerManager returns
+		# kLSApplicationNotFoundErr because LaunchServices doesn't know
+		# we support the scheme.
+		add_custom_command (TARGET amule POST_BUILD
+			COMMAND /usr/bin/plutil -replace CFBundleURLTypes
+				-json "${AMULE_PLIST_URL_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Info.plist"
+			COMMENT "Declaring aMule.app as ed2k:// and magnet: URL handler"
+			VERBATIM
+		)
+
+		# Declare .emulecollection as a document type aMule can open, so
+		# LaunchServices offers it in Finder's "Open With" and delivers the
+		# open-document Apple Event (wxApp::MacOpenFiles) on double-click.
+		add_custom_command (TARGET amule POST_BUILD
+			COMMAND /usr/bin/plutil -replace UTImportedTypeDeclarations
+				-json "${AMULE_PLIST_IMPORTED_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Info.plist"
+			COMMAND /usr/bin/plutil -replace CFBundleDocumentTypes
+				-json "${AMULE_PLIST_DOCUMENT_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Info.plist"
+			COMMENT "Declaring aMule.app as an .emulecollection handler"
+			VERBATIM
+		)
+
 		# Copy translation catalogs into the .app bundle so the in-tree
 		# build picks them up.  wxLocale's lookup prefix on macOS is
 		# wxStandardPaths::GetDataDir() + "/locale", which resolves to
@@ -351,6 +529,56 @@ if (BUILD_MONOLITHIC)
 				)
 			endforeach()
 		endif()
+
+		# Bundle the default webserver template into the .app at
+		# Contents/Resources/webserver/default/. amuleweb's macOS
+		# template lookup in WebInterface.cpp::GetTemplateDir uses
+		# LSCopyApplicationURLsForBundleIdentifier("org.amule.aMule")
+		# to find the bundle, then expects login.php and friends under
+		# Contents/Resources/webserver/<templateName>/. The unix-style
+		# INSTALL rule in src/webserver/default/CMakeLists.txt writes
+		# to ${PKGDATADIR}/webserver/default which is outside the .app
+		# bundle scope, so without this bundling step every macOS user
+		# enabling the web server gets a fatal "Cannot find template:
+		# default" at amuleweb startup. The file list is the one set
+		# in src/webserver/default/CMakeLists.txt so the bundle stays
+		# in sync with the unix INSTALL rule automatically.
+		if (BUILD_WEBSERVER AND WEBSERVER_DEFAULT_TEMPLATE_FILES)
+			set (_tmpl_src "${CMAKE_SOURCE_DIR}/src/webserver/default")
+			set (_tmpl_dst
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Resources/webserver/default")
+			add_custom_command (TARGET amule POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E make_directory "${_tmpl_dst}"
+				COMMENT "Bundling default webserver template into aMule.app"
+				VERBATIM
+			)
+			foreach (_tmpl IN LISTS WEBSERVER_DEFAULT_TEMPLATE_FILES)
+				add_custom_command (TARGET amule POST_BUILD
+					COMMAND ${CMAKE_COMMAND} -E copy_if_different
+						"${_tmpl_src}/${_tmpl}" "${_tmpl_dst}/"
+					VERBATIM
+				)
+			endforeach()
+		endif()
+
+		# Mirror for amuleapi's static-frontend root. Resolves at
+		# runtime via LSCopyApplicationURLsForBundleIdentifier(
+		# "org.amule.aMule") + CFBundleCopyResourceURL("amuleapi-
+		# static"); see Api.cpp::ResolveDefaultStaticDir. Without this
+		# step a Mac user who installed via the .app bundle would get
+		# `404 no such endpoint` on GET / unless they hand-edited
+		# amuleapi.conf StaticRoot.
+		if (BUILD_AMULEAPI)
+			set (_apifs_src "${CMAKE_SOURCE_DIR}/src/webapi/static")
+			set (_apifs_dst
+				"$<TARGET_BUNDLE_CONTENT_DIR:amule>/Resources/amuleapi-static")
+			add_custom_command (TARGET amule POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_directory
+					"${_apifs_src}" "${_apifs_dst}"
+				COMMENT "Bundling amuleapi static frontend into aMule.app"
+				VERBATIM
+			)
+		endif()
 	endif()
 
 	install (TARGETS amule
@@ -371,8 +599,10 @@ if (BUILD_REMOTEGUI)
 	add_executable (amulegui
 		${COMMON_SOURCES}
 		${GUI_SOURCES}
+		CaptchaDialog.cpp
 		kademlia/utils/UInt128.cpp
 		amule-remote-gui.cpp
+		ECPrefsDiff.cpp
 	)
 
 	if (WIN32)
@@ -399,6 +629,17 @@ if (BUILD_REMOTEGUI)
 		PRIVATE wxWidgets::NET
 	)
 
+	# KnownFile.cpp's std::atomic<uint64> EC generation counter (and
+	# Statistics.cpp's free-space pair) needs libatomic on 32-bit targets
+	# without a hardware 8-byte CAS (PPC32, ARMv5/v6, MIPS32). amulegui
+	# compiles COMMON_SOURCES but links muleappcommon / muleappgui, not
+	# muleappcore, so it does not inherit muleappcore's copy. LIBATOMIC is
+	# set at the top of the root CMakeLists.txt — empty on 64-bit, "atomic"
+	# on 32-bit.
+	if (LIBATOMIC)
+		target_link_libraries (amulegui PRIVATE ${LIBATOMIC})
+	endif()
+
 	if (HAVE_BFD)
 		target_link_libraries (amulegui
 			PRIVATE ${BFD_LIBRARY}
@@ -411,6 +652,8 @@ if (BUILD_REMOTEGUI)
 		# need glib's include path.
 		target_include_directories (amulegui PRIVATE ${GLIB_INCLUDE_DIRS})
 		target_link_libraries (amulegui PRIVATE ${GLIB_LIBRARIES})
+		# GDBus for the Flatpak Background portal (AutostartManager).
+		target_compile_definitions (amulegui PRIVATE HAVE_GIO)
 	endif()
 
 	if (WITH_LIBAYATANA_APPINDICATOR)
@@ -443,8 +686,10 @@ if (BUILD_REMOTEGUI)
 		)
 
 		set (AMULEGUI_ICNS "${CMAKE_SOURCE_DIR}/platforms/MacOSX/amule.icns")
-		target_sources (amulegui PRIVATE ${AMULEGUI_ICNS})
-		set_source_files_properties (${AMULEGUI_ICNS} PROPERTIES
+		target_sources (amulegui PRIVATE ${AMULEGUI_ICNS} "${CMAKE_SOURCE_DIR}/LICENSE.md"
+			"${CMAKE_SOURCE_DIR}/docs/THIRDPARTY.md")
+		set_source_files_properties (${AMULEGUI_ICNS} "${CMAKE_SOURCE_DIR}/LICENSE.md"
+			"${CMAKE_SOURCE_DIR}/docs/THIRDPARTY.md" PROPERTIES
 			MACOSX_PACKAGE_LOCATION "Resources"
 		)
 
@@ -464,6 +709,44 @@ if (BUILD_REMOTEGUI)
 				-json "{\"NSAllowsArbitraryLoads\": true}"
 				"$<TARGET_BUNDLE_CONTENT_DIR:amulegui>/Info.plist"
 			COMMENT "Opting aMuleGUI.app out of App Transport Security"
+			VERBATIM
+		)
+
+		# A daemon on another computer on the LAN needs the Local Network permission.
+		add_custom_command (TARGET amulegui POST_BUILD
+			COMMAND /usr/bin/plutil -replace NSLocalNetworkUsageDescription
+				-string "aMuleGUI uses your local network to connect to an aMule daemon on another computer on your network."
+				"$<TARGET_BUNDLE_CONTENT_DIR:amulegui>/Info.plist"
+			COMMENT "Declaring aMuleGUI.app's local network use"
+			VERBATIM
+		)
+
+		# Declare aMuleGUI as a candidate ed2k:// / magnet: handler.
+		# The remote-GUI variant is a legitimate scheme handler in a
+		# remote-daemon setup — clicking a link on the laptop launches
+		# amulegui, which forwards the URL over EC to a remote amuled.
+		# Without this key macOS launches aMuleGUI for the URL but
+		# drops the URL delivery because the bundle metadata says the
+		# app doesn't advertise the scheme. Identical shape to the
+		# aMule.app patch above.
+		add_custom_command (TARGET amulegui POST_BUILD
+			COMMAND /usr/bin/plutil -replace CFBundleURLTypes
+				-json "${AMULE_PLIST_URL_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amulegui>/Info.plist"
+			COMMENT "Declaring aMuleGUI.app as ed2k:// and magnet: URL handler"
+			VERBATIM
+		)
+
+		# And as an .emulecollection handler, for the same reason: the
+		# collection is parsed locally and its links go over EC.
+		add_custom_command (TARGET amulegui POST_BUILD
+			COMMAND /usr/bin/plutil -replace UTImportedTypeDeclarations
+				-json "${AMULE_PLIST_IMPORTED_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amulegui>/Info.plist"
+			COMMAND /usr/bin/plutil -replace CFBundleDocumentTypes
+				-json "${AMULE_PLIST_DOCUMENT_TYPES}"
+				"$<TARGET_BUNDLE_CONTENT_DIR:amulegui>/Info.plist"
+			COMMENT "Declaring aMuleGUI.app as an .emulecollection handler"
 			VERBATIM
 		)
 
@@ -519,12 +802,21 @@ if (NEED_LIB_MULEAPPCOMMON)
 		${UPNP_SOURCES}
 		CFile.cpp
 		ClientCredits.cpp
+		ClientMetaTrailer.cpp
 		DataToText.cpp
 		ED2KLink.cpp
 		Friend.cpp
 		GapList.cpp
+		# Here rather than in COMMON_SOURCES: nothing in the language table
+		# varies with the per-target defines, so amule, amuled and amulegui
+		# share one object instead of each compiling their own.
+		LanguageList.cpp
 		MagnetURI.cpp
 		MemFile.cpp
+		# Lives here rather than in muleappgui because InitCommon expands
+		# .emulecollection files passed on the command line, and that path
+		# is shared by amuled - which links muleappcommon only.
+		MuleCollection.cpp
 		NetworkFunctions.cpp
 		OtherFunctions.cpp
 		Packet.cpp
@@ -551,6 +843,7 @@ if (NEED_LIB_MULEAPPCOMMON)
 		PUBLIC ${EC_INCLUDE_DIR}
 		PRIVATE ${INCLUDE_INCLUDE_DIR}
 		PRIVATE ${LIBS_INCLUDE_DIR}
+		PRIVATE ${LIBS_BINARY_INCLUDE_DIR}
 		PRIVATE ${ZLIB_INCLUDE_DIR}
 	)
 
@@ -610,13 +903,20 @@ if (NEED_LIB_MULEAPPCORE)
 		${IPFILTERSCANNER}
 		${PARSER}
 		${SCANNER}
+		${IP2COUNTRY}
+		# Deliberately here rather than in muleappcommon: amule and amuled
+		# own amuleapi-passwords, amulegui does not (its config dir is on
+		# another machine), and muleappcore is exactly the amule+amuled
+		# pair. Keeping it out of amulegui also keeps Crypto++ out of it.
+		AmuleApiCredentials.cpp
+		kademlia/kademlia/AICHHashList.cpp
 		kademlia/kademlia/Entry.cpp
 		kademlia/kademlia/Indexed.cpp
 		kademlia/kademlia/SearchManager.cpp
 		kademlia/routing/RoutingBin.cpp
 		kademlia/utils/UInt128.cpp
 		AsyncDNS.cpp
-		CanceledFileList.cpp
+		HashListFile.cpp
 		DeadSourceList.cpp
 		FileArea.cpp
 		FileAutoClose.cpp
@@ -624,9 +924,11 @@ if (NEED_LIB_MULEAPPCORE)
 		RandomFunctions.cpp
 		RC4Encrypt.cpp
 		StateMachine.cpp
+		TerminationProcessAmuleApi.cpp
 		TerminationProcessAmuleweb.cpp
 		ThreadScheduler.cpp
 		UPnPBase.cpp
+		UserHash.cpp
 	)
 
 	target_compile_definitions (muleappcore
@@ -640,6 +942,7 @@ if (NEED_LIB_MULEAPPCORE)
 		PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 		PRIVATE ${INCLUDE_INCLUDE_DIR}
 		PRIVATE ${LIBS_INCLUDE_DIR}
+		PRIVATE ${LIBS_BINARY_INCLUDE_DIR}
 	)
 
 	if (ENABLE_UPNP)
@@ -651,14 +954,33 @@ if (NEED_LIB_MULEAPPCORE)
 	target_link_libraries (muleappcore
 		PUBLIC wxWidgets::BASE
 		PRIVATE CRYPTOPP::CRYPTOPP
+		# webcommon owns the amuleapi credential format (hashing + the
+		# amuleapi-passwords file) and the EC token amuled hands the
+		# amuleapi it spawns, shared with the amuleapi binary so the two
+		# can never disagree about either. Built unconditionally, so this
+		# holds even for a -DBUILD_AMULEAPI=NO configure.
+		#
+		# PUBLIC, not PRIVATE: amule.cpp calls webcommon directly and is
+		# compiled into the amule / amuled executables rather than into
+		# this library, so those targets need the header path too. The
+		# objects already reached them transitively; only the includes
+		# did not.
+		PUBLIC webcommon
 	)
+
+	# The GeoIP resolver (IP2Country.cpp + geoip/MaxMindDBDatabase.cpp) now
+	# lives in the core library so the daemon can resolve country codes for
+	# the EC tag (#439 / #440), not just the GUI. It needs libmaxminddb.
+	if (ENABLE_IP2COUNTRY)
+		target_link_libraries (muleappcore PUBLIC MaxMindDB::Shared)
+	endif()
 
 	# DownloadBandwidthThrottler's std::atomic<int64_t> byte budget
 	# needs libatomic on 32-bit targets without a hardware 8-byte
 	# CAS (PPC32, ARMv5/v6, MIPS32). LIBATOMIC is set at the top
 	# of the root CMakeLists.txt — empty on 64-bit, "atomic" on
-	# 32-bit. Linked PUBLIC so amule / amuled / amulegui pick it
-	# up transitively.
+	# 32-bit. Linked PUBLIC so amule / amuled pick it up
+	# transitively.
 	if (LIBATOMIC)
 		target_link_libraries (muleappcore PUBLIC ${LIBATOMIC})
 	endif()
@@ -683,26 +1005,25 @@ endif()
 
 if (NEED_LIB_MULEAPPGUI)
 	add_library (muleappgui STATIC
-		${IP2COUNTRY}
-		extern/wxWidgets/listctrl.cpp
+		CountryFlags.cpp
 		BarShader.cpp
 		ColorFrameCtrl.cpp
 		EditServerListDlg.cpp
 		FileDetailListCtrl.cpp
-		MuleCollection.cpp
+		InfoGridDialog.cpp
+		ListColumnStore.cpp
+		MuleBarRenderer.cpp
+		MuleIconTextRenderer.cpp
 		MuleColour.cpp
 		MuleGifCtrl.cpp
-		MuleListCtrl.cpp
+		MuleDataViewCtrl.cpp
+		MuleVirtualDataViewCtrl.cpp
 		MuleNotebook.cpp
 		MuleTextCtrl.cpp
-		muuli_wdr.cpp
+		MuleLogCtrl.cpp
+		PartBarLegendUI.cpp
 	)
 
-	if (ENABLE_IP2COUNTRY)
-		target_link_libraries (muleappgui
-			PUBLIC MaxMindDB::Shared
-		)
-	endif()
 
 	target_compile_definitions (muleappgui
 		PRIVATE WXUSINGDLL
@@ -712,6 +1033,7 @@ if (NEED_LIB_MULEAPPGUI)
 		PUBLIC ${amule_BINARY_DIR}
 		PUBLIC ${INCLUDE_INCLUDE_DIR}
 		PUBLIC ${LIBS_INCLUDE_DIR}
+		PUBLIC ${LIBS_BINARY_INCLUDE_DIR}
 		# The build-generated icon_data.c #includes "icon_data.h",
 		# which lives in src/icons/ — needs to be on the include
 		# path for the C compile. PUBLIC so it propagates to the
@@ -739,6 +1061,26 @@ endif()
 IF (NEED_LIB_MULESOCKET)
 	add_library (mulesocket STATIC
 		LibSocket.cpp
+		# The two text operations of CNetworkAddress (parse and format) are the
+		# only ones that still compile Boost.Asio, so the type is not
+		# header-only and every target touching an address has to link this TU.
+		#
+		# It lives here rather than in muleappcommon for two reasons, both about
+		# where asio already is. mulesocket is the last static library on every
+		# executable's link line, so a one-pass linker resolves these symbols
+		# for muleappcommon and mulecommon too -- putting them in muleappcommon
+		# instead breaks amulegui, which is scanned before mulesocket. And
+		# mulesocket already links ${Boost_LIBRARIES}, which on mingw-w64 is
+		# ws2_32;mswsock -- exactly what asio's winsock_init needs, and what
+		# targets that merely include NetworkAddress.h must not require.
+		NetworkAddress.cpp
+		# The one interface enumeration in the tree. Here rather than in
+		# muleappcommon because LibSocketAsio.cpp resolves a bind-to-interface
+		# name through it and mulesocket does not link muleappcommon, while
+		# every target that links muleappcommon links mulesocket too - so this
+		# is the placement that reaches amuled, amule, amulegui and the
+		# preferences dialog with a single copy.
+		NetworkInterfaces.cpp
 	)
 
 	target_compile_definitions (mulesocket
@@ -749,12 +1091,22 @@ IF (NEED_LIB_MULESOCKET)
 		PUBLIC ${amule_BINARY_DIR}
 		PUBLIC ${INCLUDE_INCLUDE_DIR}
 		PUBLIC ${LIBS_INCLUDE_DIR}
+		PUBLIC ${LIBS_BINARY_INCLUDE_DIR}
 	)
 
 	target_link_libraries (mulesocket
 		PRIVATE ${Boost_LIBRARIES}
 		PUBLIC wxWidgets::BASE
 	)
+	if (WIN32)
+		# GetAdaptersAddresses() in NetworkInterfaces.cpp enumerates the
+		# adapters that LibSocketAsio.cpp resolves a Windows FriendlyName
+		# against for bind-to-interface.
+		# PUBLIC (not PRIVATE): mulesocket is a static lib, so the dependency
+		# must propagate to every consumer that links it, not just to
+		# mulesocket itself.
+		target_link_libraries (mulesocket PUBLIC iphlpapi)
+	endif()
 endif()
 
 # On MinGW-built Windows targets, bundle the MSYS2 MinGW64 runtime DLLs
@@ -815,4 +1167,26 @@ if (WIN32 AND MINGW AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.16)
 			"set externally. Install mingw-w64-*-ca-certificates and "
 			"re-run cmake to populate this.")
 	endif()
+endif()
+
+# `gettext_process_po_files` puts the per-language `.gmo` builds in the
+# `all` target but adds no dependency to any specific binary target.
+# Building one binary in isolation (e.g. `cmake --build build --target
+# amuled`) therefore skips the `.gmo` step, and the subsequent `cmake
+# --install build` errors with "file INSTALL cannot find
+# /.../build/po/<lang>.gmo: No such file or directory" because the
+# `install (FILES ${gmo})` rules issued from `po/CMakeLists.txt` expect
+# them to exist.
+#
+# Make every NLS-aware executable take a hard dependency on the
+# CMake-internal `pofiles` aggregator that `gettext_process_po_files`
+# maintains. A partial-target build now transitively builds the catalogs
+# it would later install. Skipped under ENABLE_NLS=OFF because
+# `pofiles` is only created when `add_subdirectory(po)` runs.
+if (ENABLE_NLS AND TARGET pofiles)
+	foreach (_bin amule amuled amulecmd amulegui amuleweb ed2k alc alcc cas wxcas fileview)
+		if (TARGET ${_bin})
+			add_dependencies (${_bin} pofiles)
+		endif()
+	endforeach()
 endif()

@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -23,46 +23,350 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
+#include "ClientUDPSocket.h" // Interface declarations
 
-#include "ClientUDPSocket.h"	// Interface declarations
+#include <algorithm>
+#include <array>
 
 #include <protocol/Protocols.h>
 #include <protocol/ed2k/Client2Client/TCP.h> // Sometimes we reply with TCP packets.
 #include <protocol/ed2k/Client2Client/UDP.h>
 #include <protocol/kad2/Client2Client/UDP.h>
 #include <common/EventIDs.h>
-#include <common/Format.h>	// Needed for CFormat
+#include <common/Format.h> // Needed for CFormat
 
-#include "Preferences.h"		// Needed for CPreferences
-#include "PartFile.h"			// Needed for CPartFile
-#include "updownclient.h"		// Needed for CUpDownClient
-#include "UploadQueue.h"		// Needed for CUploadQueue
-#include "Packet.h"				// Needed for CPacket
-#include "SharedFileList.h"		// Needed for CSharedFileList
-#include "DownloadQueue.h"		// Needed for CDownloadQueue
-#include "Statistics.h"			// Needed for theStats
-#include "amule.h"				// Needed for theApp
-#include "ClientList.h"			// Needed for clientlist (buddy support)
-#include "ClientTCPSocket.h"	// Needed for CClientTCPSocket
-#include "MemFile.h"			// Needed for CMemFile
+#include "Preferences.h"     // Needed for CPreferences
+#include "PartFile.h"        // Needed for CPartFile
+#include "updownclient.h"    // Needed for CUpDownClient
+#include "UploadQueue.h"     // Needed for CUploadQueue
+#include "Packet.h"          // Needed for CPacket
+#include "SharedFileList.h"  // Needed for CSharedFileList
+#include "DownloadQueue.h"   // Needed for CDownloadQueue
+#include "Statistics.h"      // Needed for theStats
+#include "amule.h"           // Needed for theApp
+#include "ClientList.h"      // Needed for clientlist (buddy support)
+#include "ClientTCPSocket.h" // Needed for CClientTCPSocket
+#include "MemFile.h"         // Needed for CMemFile
 #include "Logger.h"
 #include "kademlia/kademlia/Kademlia.h"
 #include "kademlia/utils/KadUDPKey.h"
+#include "KadBuddyIdLayout.h" // Needed for MatchesBuddyIdEitherLayout (#1835)
 #include <zlib.h>
 #include "EncryptedDatagramSocket.h"
+#ifdef AMULE_UTP_TRANSPORT
+#include "UtpLibraryAdapter.h"
+#include "UtpStreamAcceptor.h"
+#endif
+#ifdef AMULE_QUIC_TRANSPORT
+#include "QuicTls.h"
+#include "QuicNgtcp2Adapter.h"
+#include "QuicSocketTransport.h"
+#include "QuicNattProtocol.h"
+#include "NatRendezvousPolicy.h"
+#include "QuicCapsRequestLedger.h"
+#include "QuicCapabilityCache.h"
+#endif
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+#include "LugdunumNatTraversal.h"   // Needed for IsServerWayDatagramFromOurServer, ParseForwardedCallback
+#include "LugdunumNatCallbackLog.h" // Needed for LogForwardedCallback
+#include "ServerConnect.h"          // Needed for CServerConnect
+#include "Server.h"                 // Needed for CServer, and transitively OP_NAT_CALLBACKREQUESTED_UDP
+#include "ServerList.h"             // Needed for theApp->serverlist->GetServerByAddress
+#include "NatServerHolePunch.h"     // Needed for expected punch endpoints
+#include "IPFilter.h"               // Needed for IsFiltered
+#include "NetworkFunctions.h"       // Needed for IsGoodIP
+#include "ClientRef.h"              // Needed for a safe temporary dial client
+#include "ListenSocket.h"           // Needed for TooManySockets
+#endif
 
 //
 // CClientUDPSocket -- Extended eMule UDP socket
 //
 
-CClientUDPSocket::CClientUDPSocket(const amuleIPV4Address& address, const CProxyData* ProxyData)
-	: CMuleUDPSocket("Client UDP-Socket", ID_CLIENTUDPSOCKET_EVENT, address, ProxyData)
+#ifdef AMULE_QUIC_TRANSPORT
+namespace
+{
+std::array<uint8_t, 16> QuicLocalIdentityFromUserHash();
+
+bool QuicNatTEnabled()
+{
+	// QUIC NAT-T has its own amule.conf opt-in. It must not inherit the legacy
+	// server-coordinated NAT settings, and remains available in QUIC-only builds.
+	return thePrefs::IsQuicNatTEnabled();
+}
+
+uint8_t QuicLocalCapabilityOptions()
+{
+	return static_cast<uint8_t>(QuicNatt::EAQC_CAP_QUIC |
+				    ((Kademlia::CPrefs::GetMyConnectOptions(false, true) &
+					     QuicNatt::EAQC_CAP_DIRECT_CALLBACK) != 0
+						    ? QuicNatt::EAQC_CAP_DIRECT_CALLBACK
+						    : 0) |
+#ifdef AMULE_UTP_TRANSPORT
+				    QuicNatt::EAQC_CAP_UTP
+#else
+				    0
+#endif
+	);
+}
+} // namespace
+
+bool CClientUDPSocket::SendQuicCapsRequest(const std::array<uint8_t, 16> &peer,
+	uint32_t ipv4,
+	uint16_t udpPort,
+	const std::array<uint8_t, 16> &fileHash)
+{
+	const auto zero = std::array<uint8_t, 16>{};
+	if (!QuicNatTEnabled() || peer == zero || ipv4 == 0 || udpPort == 0 || !Ok())
+		return false;
+	const auto frame = QuicNatt::EncodeEaqcFrame(
+		QuicLocalCapabilityOptions(), QuicLocalIdentityFromUserHash(), peer, fileHash);
+	auto packet = std::make_unique<CPacket>(
+		OP_NATT_FRAME_CAPS, static_cast<uint32>(frame.size()), OP_UDPRESERVEDPROT2);
+	packet->CopyToDataBuffer(0, frame.data(), static_cast<unsigned int>(frame.size()));
+	SendPacket(packet.release(), ipv4, udpPort, false, nullptr, false, 0);
+	m_capsRequestLedger.Add(peer, ipv4, udpPort, fileHash, ::GetTickCount64());
+	return true;
+}
+
+bool CClientUDPSocket::TryQuicDial(const std::array<uint8_t, 16> &peer,
+	uint32_t ipv4,
+	uint16_t udpPort,
+	const std::array<uint8_t, 16> &fileHash,
+	CUpDownClient *owner)
+{
+	if (!QuicNatTEnabled())
+		return false;
+	const uint64_t now = ::GetTickCount64();
+	const auto result = m_capabilityCache.Lookup(peer, now);
+	if (result.state == QuicCapabilityState::Unknown) {
+		SendQuicCapsRequest(peer, ipv4, udpPort, fileHash);
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+		// Only server-vouched LowID dials pass an owner, and only they have a uTP fallback to hold.
+		if (owner != nullptr) {
+			m_quicCapsHoldoffs.Add({ peer, ipv4, udpPort, fileHash },
+				now,
+				CCLIENTREF(owner, "CClientUDPSocket::quicCapsHoldoff"));
+			return true;
+		}
+#endif
+		return false;
+	}
+	if (result.state != QuicCapabilityState::Compatible || ipv4 == 0 || udpPort == 0 || !Ok())
+		return false;
+	if (m_quic.Dial(CNetworkAddress::FromIPv4NetworkOrder(ipv4), udpPort, peer, now, owner))
+		return true;
+	m_capabilityCache.RememberFailure(peer, now, 30000);
+	return false;
+}
+
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+CQuicCapsHoldoffs<CClientRef>::SCallbacks CClientUDPSocket::QuicCapsHoldoffCallbacks()
+{
+	using Target = CQuicCapsHoldoffs<CClientRef>::STarget;
+	return { [](CClientRef &owner) { return owner.GetClientChecked() != nullptr; },
+		[this](const std::array<uint8_t, 16> &peer, uint64_t nowMs) {
+			return m_capabilityCache.Lookup(peer, nowMs).state;
+		},
+		[this](const Target &target) {
+			SendQuicCapsRequest(target.peer, target.ipv4, target.udpPort, target.fileHash);
+		},
+		[this](const Target &target, CClientRef &owner, uint64_t nowMs) {
+			return target.ipv4 != 0 && target.udpPort != 0 && Ok() &&
+			       m_quic.Dial(CNetworkAddress::FromIPv4NetworkOrder(target.ipv4),
+				       target.udpPort,
+				       target.peer,
+				       nowMs,
+				       owner.GetClientChecked());
+		},
+		[this](const Target &target, CClientRef &owner, uint64_t nowMs) {
+			m_capabilityCache.RememberFailure(target.peer, nowMs, 30000);
+			owner.GetClientChecked()->QuicDialFailed();
+		},
+		[](CClientRef &owner) { owner.GetClientChecked()->QuicDialFailed(); } };
+}
+#endif
+
+namespace
+{
+//! What CQuicNgtcp2Factory asserts as "who we are" in the EAQN1 proof exchange
+//! (QuicNattProtocol.h) every inbound QUIC stream goes through before being handed off.
+std::array<uint8_t, 16> QuicLocalIdentityFromUserHash()
+{
+	std::array<uint8_t, 16> identity{};
+	std::copy_n(thePrefs::GetUserHash().GetHash(), identity.size(), identity.begin());
+	return identity;
+}
+
+//! Sends a QUIC datagram the same way SendUtpDatagram() sends a uTP one: wrapped as an
+//! OP_NATT_FRAME_QUIC reserved-protocol frame, unobfuscated. There is no established peer
+//! identity/hash to obfuscate with for a connection this socket did not dial -- every QUIC
+//! connection here is inbound -- and the datagram's own TLS 1.3 protection does not depend on
+//! aMule's separate ed2k UDP obfuscation layer either way.
+class CQuicUdpSink final : public IQuicDatagramSink
+{
+public:
+	explicit CQuicUdpSink(CClientUDPSocket &socket)
+	: m_socket(socket)
+	{
+	}
+
+	bool SendDatagram(
+		const uint8_t *payload, size_t length, const CNetworkAddress &address, uint16_t port) override
+	{
+		uint32_t ip = 0;
+		// Maximum IPv4 UDP payload, less the aMule envelope -- the same bound
+		// QueueUtpDatagram() enforces for the same reason.
+		if (!address.ToIPv4NetworkOrder(ip) || length > 65507 - 2 ||
+			(length != 0 && payload == nullptr)) {
+			return false;
+		}
+		auto packet = std::make_unique<CPacket>(
+			OP_NATT_FRAME_QUIC, static_cast<uint32_t>(length), OP_UDPRESERVEDPROT2);
+		if (length != 0) {
+			packet->CopyToDataBuffer(0, payload, static_cast<unsigned int>(length));
+		}
+		m_socket.SendPacket(packet.release(), ip, port, false, nullptr, false, 0);
+		return true;
+	}
+
+private:
+	CClientUDPSocket &m_socket;
+};
+} // namespace
+#endif
+
+CClientUDPSocket::CClientUDPSocket(const amuleIPV4Address &address, const CProxyData *ProxyData)
+: CMuleUDPSocket("Client UDP-Socket", ID_CLIENTUDPSOCKET_EVENT, address, ProxyData)
+#ifdef AMULE_UTP_TRANSPORT
+, m_utp(CreateUtpLibrary(), *this)
+#endif
+#ifdef AMULE_QUIC_TRANSPORT
+, m_quicCredentials(CreateProductionQuicCredentials())
+, m_quicSink(std::make_shared<CQuicUdpSink>(*this))
+, m_quicEngine(CreateProductionQuicNgtcp2Engine())
+, m_quicFactory(std::make_unique<CQuicNgtcp2Factory>(
+	  CQuicTlsPolicy{ m_quicCredentials.get() },
+	  m_quicSink,
+	  m_quicEngine,
+	  QuicLocalIdentityFromUserHash(),
+	  nullptr,
+	  [](CUpDownClient *owner, std::unique_ptr<IStreamTransport> transport) -> CQuicSocketTransport * {
+		  if (owner == nullptr)
+			  return nullptr;
+		  auto *raw = dynamic_cast<CQuicSocketTransport *>(transport.get());
+		  if (raw == nullptr)
+			  return nullptr;
+		  // The QUIC handoff must not let the socket constructor silently orphan a
+		  // disconnected TCP/uTP socket. Remove that owner link first; the constructor
+		  // then installs the new socket through the normal SetClient path.
+		  if (!owner->ReplaceSocket(nullptr))
+			  return nullptr;
+		  auto *socket = new CClientTCPSocket(owner, thePrefs::GetProxyData());
+		  socket->AttachTransport(std::move(transport));
+		  return raw;
+	  },
+	  [this](CUpDownClient *owner, const std::array<uint8_t, 16> &peer) {
+		  m_capabilityCache.RememberFailure(peer, ::GetTickCount64(), 30000);
+		  if (owner != nullptr)
+			  owner->QuicDialFailed();
+	  }))
+, m_quic(m_quicFactory.get())
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+, m_quicCapsHoldoffs(QuicCapsHoldoffCallbacks())
+#endif
+#endif
 {
 	if (!thePrefs::IsUDPDisabled()) {
 		Open();
 	}
+#ifdef AMULE_UTP_TRANSPORT
+	// Arm the service before the first outbound dial, not only after ingress.
+	m_utp.Configure();
+	m_utp.SetAcceptor(&m_utpAcceptor);
+#endif
+#ifdef AMULE_QUIC_TRANSPORT
+	m_quicFactory->SetAcceptor(&m_quicAcceptor);
+#endif
 }
 
+bool CClientUDPSocket::Rebind(const amuleIPV4Address &address)
+{
+	// UDP can be disabled in preferences while the client socket object remains
+	// alive. Keep its future bind address up to date without opening a socket.
+	if (thePrefs::IsUDPDisabled()) {
+		Close();
+		return SetBindAddressIfClosed(address);
+	}
+	return CMuleUDPSocket::Rebind(address);
+}
+
+#ifdef AMULE_UTP_TRANSPORT
+void CClientUDPSocket::Close()
+{
+	wxASSERT(wxIsMainThread());
+	// The uTP context is not destroyed here. Close() and Open() are how a lost
+	// Kad connection is recovered, and libutp does not own this socket: it only
+	// asks us to send. Destroying the context would end every live uTP stream
+	// for a reconnect that leaves TCP peers untouched.
+	CMuleUDPSocket::Close();
+}
+
+CClientUDPSocket::~CClientUDPSocket()
+{
+	m_utp.Destroy();
+}
+
+void CClientUDPSocket::TickUtp()
+{
+	wxASSERT(wxIsMainThread());
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+	TickLugdunumCallbackRendezvous();
+#endif
+	m_utp.Tick();
+}
+
+void CClientUDPSocket::SendUtpDatagram(const uint8_t *payload,
+	size_t length,
+	uint32_t ip,
+	uint16_t port,
+	bool encrypt,
+	const uint8_t *userHash)
+{
+	wxASSERT(wxIsMainThread());
+	// The crypt parameters arrive with the datagram, carried down from the
+	// socket that produced it.
+	//
+	// They are not derived here, and deriving them here is what the removed
+	// FindClientByIP(ip, port) did wrong: it matched GetUserPort(), the ed2k
+	// TCP port, against the peer's UDP port, so with the aMule defaults of 4662
+	// and 4672 it never matched and the answer was "no encryption" by accident.
+	// Worse, it could match a different peer at the same address that happened
+	// to listen on a TCP port equal to the UDP port being dialled, keying the
+	// datagram on that client's hash so the real recipient could not decrypt.
+	//
+	// Counted here rather than inside QueueUtpDatagram(), which is deliberately
+	// free of the application's headers. The figure is the datagram that
+	// leaves: the payload, the two-byte 0xB2 envelope, and the crypt header
+	// when there is one. OnPacketReceived() counts the raw datagram before
+	// decryption, so without that last term aMule would under-report its own
+	// upload by eight bytes for every obfuscated datagram.
+	const std::uint64_t overhead = length + kUtpEnvelopeBytes + (encrypt ? kUtpCryptHeaderBytes : 0);
+	theStats::AddUpOverheadOther(overhead);
+	QueueUtpDatagram<CPacket>(*this, payload, length, ip, port, encrypt, userHash);
+}
+#endif
+
+#ifdef AMULE_QUIC_TRANSPORT
+void CClientUDPSocket::TickQuic()
+{
+	wxASSERT(wxIsMainThread());
+	m_quic.Tick(::GetTickCount64());
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+	m_quicCapsHoldoffs.Service(::GetTickCount64());
+#endif
+}
+#endif
 
 void CClientUDPSocket::OnReceive(int errorCode)
 {
@@ -74,247 +378,870 @@ void CClientUDPSocket::OnReceive(int errorCode)
 	}
 }
 
-
-void CClientUDPSocket::OnPacketReceived(uint32 ip, uint16 port, uint8_t* buffer, size_t length)
+void CClientUDPSocket::OnPacketReceived(
+	const CNetworkAddress &address, uint16 port, uint8_t *buffer, size_t length)
 {
 	wxCHECK_RET(length >= 2, "Invalid packet.");
+
+	// Legacy encrypted/Kad packet handlers remain IPv4-only; keep the family boundary explicit.
+	uint32 ip;
+	if (!GetIPv4PacketAddress(address, ip, logClientUDP, "client")) {
+		return;
+	}
+
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+	if (TryProcessServerWayNatCallback(ip, buffer, length)) {
+		return;
+	}
+#endif
 
 	uint8_t *decryptedBuffer;
 	uint32_t receiverVerifyKey;
 	uint32_t senderVerifyKey;
-	int packetLen = CEncryptedDatagramSocket::DecryptReceivedClient(buffer, length, &decryptedBuffer, ip, &receiverVerifyKey, &senderVerifyKey);
+	int packetLen = CEncryptedDatagramSocket::DecryptReceivedClient(
+		buffer, length, &decryptedBuffer, ip, &receiverVerifyKey, &senderVerifyKey);
 
 	uint8_t protocol = decryptedBuffer[0];
-	uint8_t opcode	 = decryptedBuffer[1];
+	uint8_t opcode = decryptedBuffer[1];
 
 	if (packetLen >= 1) {
 		try {
 			switch (protocol) {
-				case OP_EMULEPROT:
+			case OP_EMULEPROT:
+				// Needs protocol + opcode before any payload; a 1-byte packet would
+				// make packetLen - 2 underflow to a huge length.
+				if (packetLen >= 2) {
 					ProcessPacket(decryptedBuffer + 2, packetLen - 2, opcode, ip, port);
-					break;
+				} else {
+					throw wxString("eMule UDP packet too short");
+				}
+				break;
 
-				case OP_KADEMLIAHEADER:
-					theStats::AddDownOverheadKad(length);
-					if (packetLen >= 2) {
-						Kademlia::CKademlia::ProcessPacket(decryptedBuffer, packetLen, wxUINT32_SWAP_ALWAYS(ip), port, (Kademlia::CPrefs::GetUDPVerifyKey(ip) == receiverVerifyKey), Kademlia::CKadUDPKey(senderVerifyKey, theApp->GetPublicIP(false)));
+			case OP_KADEMLIAHEADER:
+				theStats::AddDownOverheadKad(length);
+				if (packetLen >= 2) {
+					Kademlia::CKademlia::ProcessPacket(decryptedBuffer,
+						packetLen,
+						wxUINT32_SWAP_ALWAYS(ip),
+						port,
+						(Kademlia::CPrefs::GetUDPVerifyKey(ip) == receiverVerifyKey),
+						Kademlia::CKadUDPKey(
+							senderVerifyKey, theApp->GetPublicIP(false)));
+				} else {
+					throw wxString("Kad packet too short");
+				}
+				break;
+
+			case OP_KADEMLIAPACKEDPROT:
+				theStats::AddDownOverheadKad(length);
+				if (packetLen >= 2) {
+					uint32_t newSize = packetLen * 10 + 300; // Should be enough...
+					std::vector<uint8_t> unpack(newSize);
+					uLongf unpackedsize = newSize - 2;
+					uint16_t result = uncompress(&(unpack[2]),
+						&unpackedsize,
+						decryptedBuffer + 2,
+						packetLen - 2);
+					if (result == Z_OK) {
+						AddDebugLogLineN(logClientKadUDP,
+							"Correctly uncompressed Kademlia packet");
+						unpack[0] = OP_KADEMLIAHEADER;
+						unpack[1] = opcode;
+						Kademlia::CKademlia::ProcessPacket(&(unpack[0]),
+							unpackedsize + 2,
+							wxUINT32_SWAP_ALWAYS(ip),
+							port,
+							(Kademlia::CPrefs::GetUDPVerifyKey(ip) ==
+								receiverVerifyKey),
+							Kademlia::CKadUDPKey(
+								senderVerifyKey, theApp->GetPublicIP(false)));
 					} else {
-						throw wxString("Kad packet too short");
+						AddDebugLogLineN(logClientKadUDP,
+							"Failed to uncompress Kademlia packet");
 					}
-					break;
+				} else {
+					throw wxString("Kad packet (compressed) too short");
+				}
+				break;
 
-				case OP_KADEMLIAPACKEDPROT:
-					theStats::AddDownOverheadKad(length);
-					if (packetLen >= 2) {
-						uint32_t newSize = packetLen * 10 + 300; // Should be enough...
-						std::vector<uint8_t> unpack(newSize);
-						uLongf unpackedsize = newSize - 2;
-						uint16_t result = uncompress(&(unpack[2]), &unpackedsize, decryptedBuffer + 2, packetLen - 2);
-						if (result == Z_OK) {
-							AddDebugLogLineN(logClientKadUDP, "Correctly uncompressed Kademlia packet");
-							unpack[0] = OP_KADEMLIAHEADER;
-							unpack[1] = opcode;
-							Kademlia::CKademlia::ProcessPacket(&(unpack[0]), unpackedsize + 2, wxUINT32_SWAP_ALWAYS(ip), port, (Kademlia::CPrefs::GetUDPVerifyKey(ip) == receiverVerifyKey), Kademlia::CKadUDPKey(senderVerifyKey, theApp->GetPublicIP(false)));
-						} else {
-							AddDebugLogLineN(logClientKadUDP, "Failed to uncompress Kademlia packet");
-						}
-					} else {
-						throw wxString("Kad packet (compressed) too short");
-					}
-					break;
+			case OP_UDPRESERVEDPROT2:
+				// eMuleAI NAT traversal. Not an eD2k opcode: the byte after the
+				// protocol byte is a frame type, so it is dispatched here rather
+				// than through ProcessPacket(), whose second argument is an opcode.
+				//
+				// Counted as overhead like every sibling branch: these bytes cross
+				// the wire whether or not we can serve the frame, and leaving them
+				// out makes aMule's own figures disagree with what the link shows.
+				//
+				// This branch still reaches no *packet* accounting, which is what
+				// keeps a dropped frame from feeding a ban: CPacketTracking is only
+				// entered from the Kad listener, and an eMuleAI peer's NAT-T
+				// traffic would otherwise read as malformed. Statistics and bans are
+				// separate subsystems; only the second one must stay out of reach.
+				theStats::AddDownOverheadOther(length);
+				ProcessReservedProt2Frame(decryptedBuffer + 1, packetLen - 1, ip, port);
+				break;
 
-				default:
-					AddDebugLogLineN(logClientUDP, CFormat("Unknown opcode on received packet: 0x%x") % protocol);
+			default:
+				AddDebugLogLineN(logClientUDP,
+					CFormat("Unknown opcode on received packet: 0x%x") % protocol);
 			}
-		} catch (const wxString& DEBUG_ONLY(e)) {
+		} catch (const wxString &DEBUG_ONLY(e)) {
 			AddDebugLogLineN(logClientUDP, "Error while parsing UDP packet: " + e);
-		} catch (const CInvalidPacket& DEBUG_ONLY(e)) {
+		} catch (const CInvalidPacket &DEBUG_ONLY(e)) {
 			AddDebugLogLineN(logClientUDP, "Invalid UDP packet encountered: " + e.what());
-		} catch (const CEOFException& DEBUG_ONLY(e)) {
-			AddDebugLogLineN(logClientUDP, "Malformed packet encountered while parsing UDP packet: " + e.what());
+		} catch (const CEOFException &DEBUG_ONLY(e)) {
+			AddDebugLogLineN(logClientUDP,
+				"Malformed packet encountered while parsing UDP packet: " + e.what());
 		}
 	}
 }
 
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+bool CClientUDPSocket::TryProcessServerWayNatCallback(uint32 ip, uint8_t *buffer, size_t length)
+{
+	if (theApp->serverconnect == nullptr) {
+		return false;
+	}
+	CServer *server = theApp->serverconnect->GetCurrentServer();
+	if (server == nullptr) {
+		return false;
+	}
+	// The server UDP fields are updated on the server-list entry, not on cur_server's snapshot.
+	CServer *serverListEntry =
+		theApp->serverlist->GetServerByAddress(server->GetAddress(), server->GetPort());
+	if (serverListEntry == nullptr) {
+		return false;
+	}
+	const LugdunumNatTraversal::ServerWayDatagramFacts facts{
+		ip, server->GetIP(), server->IsLugdunumNatCallbackActive()
+	};
+	if (!LugdunumNatTraversal::IsServerWayDatagramFromOurServer(facts)) {
+		return false;
+	}
 
-void CClientUDPSocket::ProcessPacket(uint8_t* packet, int16 size, int8 opcode, uint32 host, uint16 port)
+	// A pending crypt-ping reply's challenge comes first, as in CServerUDPSocket::OnPacketReceived.
+	const std::uint32_t key =
+		LugdunumNatTraversal::SelectServerWayKey(serverListEntry->GetCryptPingReplyPending(),
+			serverListEntry->GetChallenge(),
+			serverListEntry->GetServerKeyUDP());
+	uint8_t *decrypted = buffer;
+	const int decryptedLen = CEncryptedDatagramSocket::DecryptReceivedServer(
+		buffer, static_cast<int>(length), &decrypted, key, ip);
+	// Every non-decrypting path returns the input length unchanged; a decrypt strips the header.
+	if (decryptedLen >= static_cast<int>(length) || decrypted == nullptr || decryptedLen < 2) {
+		return false;
+	}
+	// Decrypted in place and authenticated as our server's: never hand it to the client path.
+	if (decrypted[0] != OP_EDONKEYPROT || decrypted[1] != OP_NAT_CALLBACKREQUESTED_UDP) {
+		AddDebugLogLineN(logClientUDP,
+			CFormat("Unexpected server UDP packet 0x%02x/0x%02x on the client socket") %
+				decrypted[0] % decrypted[1]);
+		return true;
+	}
+
+	const LugdunumNatTraversal::ForwardedCallback callback =
+		LugdunumNatTraversal::ParseForwardedCallback(decrypted + 2, decryptedLen - 2);
+	LugdunumNatTraversal::DispatchForwardedCallback(
+		callback, [this](const LugdunumNatTraversal::ForwardedCallback &forwarded) {
+			LugdunumNatTraversal::LogForwardedCallback(
+				logClientUDP, "OP_NAT_CALLBACKREQUESTED_UDP", forwarded);
+#ifdef AMULE_UTP_TRANSPORT
+			DialLugdunumNatCallbackPeer(forwarded);
+#endif
+		});
+	return true;
+}
+#endif
+
+void CClientUDPSocket::ProcessReservedProt2Frame(
+	const uint8_t *frame, size_t frameLength, uint32 ip, uint16 port)
+{
+	const SReservedProt2Frame classified = ClassifyReservedProt2Frame(frame, frameLength);
+
+	switch (classified.disposition) {
+	case RP2_TRUNCATED:
+		// Nothing but the protocol byte arrived, so there is no type byte to read. Dropped
+		// without reading the window -- the guard is the point, this being the shortest
+		// datagram that can reach here.
+		if (m_truncatedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Dropping truncated NAT-T datagram from %s:%u (%u further "
+					"occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_truncatedFrameLog.TakeSuppressedCount());
+		}
+		return;
+
+	case RP2_UNKNOWN_TYPE:
+		// A frame type this protocol does not define. Dropped, and deliberately not counted
+		// anywhere: see the OP_UDPRESERVEDPROT2 comment in OnPacketReceived().
+		if (m_unknownFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Dropping NAT-T frame of unknown type 0x%02X from %s:%u (%u further "
+					"occurrences suppressed)") %
+					classified.type % Uint32toStringIP(ip) % port %
+					m_unknownFrameLog.TakeSuppressedCount());
+		}
+		return;
+
+	case RP2_KNOWN_TYPE:
+		break;
+	}
+
+	// Keep each registered type's handling in its own case: transports and capability
+	// negotiation are independently compile-gated, and unsupported types remain inert.
+	switch (classified.type) {
+	case OP_NATT_FRAME_UTP: {
+#ifdef AMULE_UTP_TRANSPORT
+		wxASSERT(wxIsMainThread());
+		// Classified before libutp sees it, because libutp answers a non-SYN frame
+		// that matches no connection with an unsolicited RST to whatever source
+		// address the datagram claimed (utp_internal.cpp, the flags != ST_SYN
+		// branch). That makes this host a reflector for a forged source, and tells
+		// a stranger who never connected that a uTP peer lives here. A SYN is the
+		// one kind that may arrive from someone we do not know; everything else has
+		// to come from an endpoint that already holds a socket.
+		const EUtpFrameKind kind = ClassifyUtpFrame(classified.payload, classified.payloadLength);
+		const std::uint64_t nowMs = ::GetTickCount64();
+		const bool fromKnownPeer = m_utp.HasRegisteredPeer(ip, port);
+		const bool fromExpectedHandshakePeer =
+			kind == EUtpFrameKind::Existing && m_utp.HasExpectedPortRemapPeer(ip, port, nowMs);
+		if (kind != EUtpFrameKind::Malformed &&
+			(kind == EUtpFrameKind::Syn || fromKnownPeer || fromExpectedHandshakePeer)) {
+			if (ProcessUtpFrame(m_utp, classified, ip, port, nowMs)) {
+				return;
+			}
+		} else if (kind == EUtpFrameKind::Existing) {
+			// The genuinely unmatched case, which used to leave as an RST with no
+			// line anywhere because libutp had already reported it handled.
+			if (m_utpUnmatchedFrameLog.ShouldLog(::GetTickCount64())) {
+				AddDebugLogLineN(logClientUDP,
+					CFormat("Dropping uTP frame from %s:%u: no uTP socket for that "
+						"peer (%u further occurrences suppressed)") %
+						Uint32toStringIP(ip) % port %
+						m_utpUnmatchedFrameLog.TakeSuppressedCount());
+			}
+			break;
+		}
+		// Reached only for a frame libutp would not even look at: shorter than a uTP
+		// header, or a version it does not implement.
+		if (m_utpMalformedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Dropping malformed uTP frame from %s:%u: too short or an "
+					"unsupported version (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_utpMalformedFrameLog.TakeSuppressedCount());
+		}
+#else
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring uTP NAT-T frame from %s:%u: no uTP transport in this "
+					"build (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+#endif
+		break;
+	}
+
+	case OP_NATT_FRAME_QUIC:
+#ifdef AMULE_QUIC_TRANSPORT
+		if (!QuicNatTEnabled())
+			break;
+		if (m_quic.ProcessDatagram(classified.payload,
+			    classified.payloadLength,
+			    CNetworkAddress::FromIPv4NetworkOrderOrAbsent(ip),
+			    port,
+			    ::GetTickCount64())) {
+			return;
+		}
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring QUIC NAT-T frame from %s:%u: QUIC context declined "
+					"datagram (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+#else
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring QUIC NAT-T frame from %s:%u: no QUIC transport in this "
+					"build (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+#endif
+		break;
+
+	case OP_NATT_FRAME_CAPS:
+#ifdef AMULE_QUIC_TRANSPORT
+	{
+		if (!QuicNatTEnabled())
+			break;
+		QuicNatt::EaqcFrame request{};
+		const auto localHash = QuicLocalIdentityFromUserHash();
+		if (!QuicNatt::DecodeEaqcFrame(
+			    classified.payload, classified.payloadLength, localHash, request)) {
+			break;
+		}
+		const auto address = CNetworkAddress::FromIPv4NetworkOrderOrAbsent(ip);
+		const auto now = ::GetTickCount64();
+		if (!m_capsAckLimiter.Admit(address, now)) {
+			break;
+		}
+		const auto ack = QuicNatt::EncodeEaqcFrame(
+			QuicLocalCapabilityOptions(), localHash, request.senderUserHash, request.fileHash);
+		auto response = std::make_unique<CPacket>(
+			OP_NATT_FRAME_CAPS_ACK, static_cast<uint32>(ack.size()), OP_UDPRESERVEDPROT2);
+		response->CopyToDataBuffer(0, ack.data(), static_cast<unsigned int>(ack.size()));
+		SendPacket(response.release(), ip, port, false, nullptr, false, 0);
+	}
+#else
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring NAT-T CAPS from %s:%u: no QUIC transport in this "
+					"build (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+#endif
+	break;
+
+	case OP_NATT_FRAME_CAPS_ACK:
+#ifdef AMULE_QUIC_TRANSPORT
+	{
+		if (!QuicNatTEnabled())
+			break;
+		QuicNatt::EaqcFrame ack{};
+		const auto now = ::GetTickCount64();
+		if (!QuicNatt::DecodeEaqcFrame(classified.payload,
+			    classified.payloadLength,
+			    QuicLocalIdentityFromUserHash(),
+			    ack))
+			break;
+		const auto zero = std::array<uint8_t, 16>{};
+		if (ack.senderUserHash == zero || ack.options == 0 ||
+			!m_capsRequestLedger.Consume(ack.senderUserHash, ip, port, ack.fileHash, now))
+			break;
+		m_capabilityCache.Remember(ack.senderUserHash, ack.options, now, 29 * 60 * 1000);
+	}
+#else
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring NAT-T CAPS_ACK from %s:%u: no QUIC transport in this "
+					"build (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+#endif
+	break;
+
+	case OP_NATT_FRAME_KEY:
+		if (m_unservedFrameLog.ShouldLog(::GetTickCount64())) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Ignoring NAT-T key frame from %s:%u: no NAT traversal in this "
+					"build (%u further occurrences suppressed)") %
+					Uint32toStringIP(ip) % port %
+					m_unservedFrameLog.TakeSuppressedCount());
+		}
+		break;
+
+	default:
+		// Unreachable: ClassifyReservedProt2Frame only reports RP2_KNOWN_TYPE for the five
+		// cases above. Kept so that adding a type there without a case here fails loudly
+		// rather than silently taking the drop path.
+		wxFAIL;
+		break;
+	}
+}
+
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+bool CClientUDPSocket::DialLowIdHolePunchPeer(
+	uint32 ip, uint16 tcpPort, uint16 udpPort, const std::array<std::uint8_t, 16> &userHash)
+{
+	if (tcpPort == 0 || udpPort == 0 || !Ok() || !m_utp.IsAvailable() ||
+		!IsGoodIP(ip, thePrefs::FilterLanIPs()) || theApp->ipfilter->IsFiltered(ip) ||
+		theApp->clientlist->IsBannedClient(CNetworkAddress::FromIPv4NetworkOrderOrAbsent(ip)) ||
+		theApp->listensocket->TooManySockets()) {
+		return false;
+	}
+	// This temporary client is not a download source. OP_HELLO, not server-supplied
+	// INFO fields, decides which existing LowID source the new stream belongs to.
+	CUpDownClient *client = new CUpDownClient(tcpPort, ip, 0, 0, nullptr, true, false);
+	// The server-vouched punch dial needs HasValidHash() for the CAPS probe and the QUIC
+	// selection in TryServerVouchedLowIdUtpDial(); set it before AddClient() so the client
+	// list indexes it immediately, matching the OP_DIRECTCALLBACKREQ pattern. The target-side
+	// dial (OP_HOLEPUNCH-triggered, no 0x61 in hand) has nothing to pass here, and an all-zero
+	// hash is not a real one: skip the call rather than running the hash-list/chat-adoption
+	// machinery in SetUserHash() for nothing.
+	if (userHash != std::array<std::uint8_t, 16>{}) {
+		client->SetUserHash(CMD4Hash(userHash.data()));
+	}
+	theApp->clientlist->AddClient(client);
+	CClientRef ref{ client CLIENT_DEBUGSTRING("LowID hole punch dial") };
+	client->SetUDPPort(udpPort);
+	client->MarkLowIdHolePunchDial();
+	const bool started = client->TryServerVouchedLowIdUtpDial();
+	if (!started) {
+		if (CUpDownClient *checked = ref.GetClientChecked()) {
+			checked->Safe_Delete();
+		}
+	}
+	return started;
+}
+
+bool CClientUDPSocket::IsLugdunumNatCallbackCoolingDown(const LugdunumNatTraversal::CallbackFailureKey &key)
+{
+	return m_lugdunumCallbackFailures.IsCoolingDown(key, ::GetTickCount64());
+}
+
+void CClientUDPSocket::RecordLugdunumNatCallbackFailure(const LugdunumNatTraversal::CallbackFailureKey &key)
+{
+	m_lugdunumCallbackFailures.RecordFailure(key, ::GetTickCount64());
+}
+
+void CClientUDPSocket::ClearLugdunumNatCallbackFailure(const LugdunumNatTraversal::CallbackFailureKey &key)
+{
+	m_lugdunumCallbackFailures.Clear(key);
+}
+
+bool CClientUDPSocket::IsLugdunumCallbackRendezvousActive(
+	const LugdunumNatTraversal::CallbackFailureKey &key) const
+{
+	return m_lugdunumCallbackRendezvous.IsActive(key);
+}
+
+void CClientUDPSocket::CompleteLugdunumCallbackRendezvous(const LugdunumNatTraversal::CallbackFailureKey &key)
+{
+	m_lugdunumCallbackRendezvous.Complete(key);
+}
+
+void CClientUDPSocket::SendLugdunumNatCallbackRequest(const LugdunumNatTraversal::CallbackFailureKey &key)
+{
+	if (theApp->serverconnect == nullptr || !Ok()) {
+		return;
+	}
+	CServer *server = theApp->serverconnect->GetCurrentServer();
+	if (server == nullptr) {
+		return;
+	}
+	CServer *serverListEntry =
+		theApp->serverlist->GetServerByAddress(server->GetAddress(), server->GetPort());
+	if (serverListEntry == nullptr) {
+		return;
+	}
+	const LugdunumNatTraversal::CallbackRequestFacts facts{ theApp->serverconnect->GetClientID(),
+		key.requesterId,
+		server->GetIP() == key.serverIp && server->GetPort() == key.serverPort,
+		server->IsLugdunumNatCallbackActive(),
+		thePrefs::IsServerCryptLayerUDPEnabled(),
+		serverListEntry->GetServerKeyUDP(),
+		serverListEntry->SupportsObfuscationUDP(),
+		thePrefs::IsLugdunumNatCallbackEnabled() };
+	if (!LugdunumNatTraversal::ShouldRequestLugdunumNatCallback(facts)) {
+		return;
+	}
+	const LugdunumNatTraversal::CallbackRequest request{ key.requesterId,
+		theApp->serverconnect->GetClientID() };
+	const auto payload = LugdunumNatTraversal::BuildCallbackRequest(request);
+	CMemFile data(payload.data(), payload.size());
+	CPacket *packet = new CPacket(data, OP_EDONKEYPROT, OP_NAT_CALLBACKREQUEST);
+	uint16 rawSize = static_cast<uint16>(packet->GetPacketSize() + 2);
+	uint8_t *raw = new uint8_t[rawSize];
+	memcpy(raw, packet->GetUDPHeader(), 2);
+	memcpy(raw + 2, packet->GetDataBuffer(), packet->GetPacketSize());
+	delete packet;
+	rawSize = static_cast<uint16>(CEncryptedDatagramSocket::EncryptSendServer(
+		&raw, rawSize, serverListEntry->GetServerKeyUDP()));
+	CMemFile encryptedData(raw + 2, rawSize - 2);
+	CPacket *encrypted = new CPacket(encryptedData, raw[0], raw[1]);
+	delete[] raw;
+	theStats::AddUpOverheadOther(encrypted->GetPacketSize());
+	SendPacket(encrypted,
+		server->GetIP(),
+		serverListEntry->GetObfuscationPortUDP(),
+		false,
+		nullptr,
+		false,
+		0);
+}
+
+void CClientUDPSocket::TickLugdunumCallbackRendezvous()
+{
+	for (const LugdunumNatTraversal::CallbackRendezvousAction &action :
+		m_lugdunumCallbackRendezvous.Tick(::GetTickCount64())) {
+		if (action.requestReverseCallback) {
+			SendLugdunumNatCallbackRequest(action.key);
+		}
+		if (action.sendKeepalive && Ok()) {
+			CPacket *punch = new CPacket(OP_HOLEPUNCH, 0, OP_EMULEPROT);
+			theStats::AddUpOverheadOther(punch->GetPacketSize());
+			SendPacket(punch, action.ip, action.udpPort, false, nullptr, false, 0);
+		}
+	}
+}
+
+bool CClientUDPSocket::DialLugdunumNatCallbackPeer(const LugdunumNatTraversal::ForwardedCallback &callback)
+{
+	CServerConnect *connect = theApp->serverconnect;
+	CServer *server = connect != nullptr ? connect->GetCurrentServer() : nullptr;
+	if (server == nullptr || !connect->IsConnected()) {
+		return false;
+	}
+	if (!LugdunumNatTraversal::ShouldDialForwardedCallback(callback,
+		    server->IsLugdunumNatCallbackActive(),
+		    thePrefs::IsLugdunumNatCallbackEnabled()) ||
+		!Ok() || !m_utp.IsAvailable() || !IsGoodIP(callback.seenIp, thePrefs::FilterLanIPs()) ||
+		theApp->ipfilter->IsFiltered(callback.seenIp) ||
+		theApp->clientlist->IsBannedClient(
+			CNetworkAddress::FromIPv4NetworkOrderOrAbsent(callback.seenIp)) ||
+		theApp->listensocket->TooManySockets()) {
+		return false;
+	}
+
+	// The forwarded endpoint is a route hint, not an identity; OP_HELLO supplies the peer ID.
+	const LugdunumNatTraversal::CallbackDialTarget target =
+		LugdunumNatTraversal::BuildCallbackDialTarget(callback);
+	const LugdunumNatTraversal::CallbackFailureKey failureKey{
+		server->GetIP(), server->GetPort(), callback.requesterId, target.ip, target.udpPort
+	};
+	if (IsLugdunumNatCallbackCoolingDown(failureKey) ||
+		!m_lugdunumCallbackActions.Admit(failureKey, ::GetTickCount64())) {
+		return false;
+	}
+
+	CUpDownClient *client = new CUpDownClient(
+		0, target.provisionalUserId, server->GetIP(), server->GetPort(), nullptr, true, false);
+	client->SetUserAddress(CNetworkAddress::FromIPv4NetworkOrder(target.ip));
+	// Only the 27-byte forward carries a hash; a shorter one leaves the client HasValidHash()
+	// false, same as before, so CAPS/QUIC stay gated on an actually-known identity.
+	if (callback.hasObfuscation) {
+		client->SetUserHash(CMD4Hash(callback.userHash.data()));
+	}
+	theApp->clientlist->AddClient(client);
+	CClientRef ref{ client CLIENT_DEBUGSTRING("Lugdunum callback dial") };
+	client->SetUDPPort(target.udpPort);
+	client->MarkLowIdHolePunchDial();
+	client->MarkLugdunumCallbackDial(failureKey);
+	const bool started = LugdunumNatTraversal::RunCallbackDialApplication(
+		failureKey,
+		[client]() { return client->TryServerVouchedLowIdUtpDial(); },
+		[this](const LugdunumNatTraversal::CallbackFailureKey &key) {
+			RecordLugdunumNatCallbackFailure(key);
+		},
+		[client](std::uint32_t requesterId) {
+			client->TrySendLugdunumNatCallbackRequest(requesterId);
+		},
+		[&ref]() {
+			if (CUpDownClient *checked = ref.GetClientChecked()) {
+				checked->Safe_Delete();
+			}
+		});
+	if (started) {
+		m_lugdunumCallbackRendezvous.Start(failureKey, target.ip, target.udpPort, ::GetTickCount64());
+	}
+	return started;
+}
+
+void CClientUDPSocket::HandleLowIdHolePunch(uint32 host, uint16 port)
+{
+	CServerConnect *connect = theApp->serverconnect;
+	if (connect == nullptr || !connect->IsConnected() || !thePrefs::IsLowIdHolePunchEnabled() ||
+		thePrefs::GetEffectiveUDPPort() == 0) {
+		return;
+	}
+	CServer *server = connect->GetCurrentServer();
+	if (server == nullptr || !server->SupportsLowIdHolePunch() ||
+		!IsGoodIP(host, thePrefs::FilterLanIPs()) || theApp->ipfilter->IsFiltered(host)) {
+		return;
+	}
+	NatServerHolePunch::IPv4 source{};
+	PokeUInt32(source.data(), host);
+	const std::uint64_t now = ::GetTickCount64();
+	const NatServerHolePunch::PunchAction action =
+		connect->LowIdHolePunchExpectedEndpoints().Take(source, port, now);
+	if (action.kind == NatServerHolePunch::PunchAction::DialNow) {
+		if (connect->LowIdHolePunchActionLimiter().Admit(now)) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("OP_HOLEPUNCH from %s; dialling its observed UDP port") %
+					Uint32_16toStringIP_Port(host, port));
+			// OP_HOLEPUNCH carries no user hash; this target-side dial has none to propagate,
+			// unlike the requester-side dial in HandleLowIdHolePunchInfo().
+			DialLowIdHolePunchPeer(host, action.tcpPort, port, std::array<std::uint8_t, 16>{});
+		}
+	} else if (action.kind == NatServerHolePunch::PunchAction::DialLater) {
+		connect->LowIdHolePunchDialBacks().Schedule(source, action.tcpPort, port, now);
+	}
+}
+#endif
+
+void CClientUDPSocket::ProcessPacket(uint8_t *packet, int16 size, int8 opcode, uint32 host, uint16 port)
 {
 	switch (opcode) {
-		case OP_REASKCALLBACKUDP: {
-			AddDebugLogLineN( logClientUDP, "Client UDP socket; OP_REASKCALLBACKUDP" );
-			theStats::AddDownOverheadOther(size);
-			CUpDownClient* buddy = theApp->clientlist->GetBuddy();
-			if( buddy ) {
-				if( size < 17 || buddy->GetSocket() == NULL ) {
-					break;
-				}
-				if (!md4cmp(packet, buddy->GetBuddyID())) {
-					/*
-						The packet has an initial 16 bytes key for the buddy.
-						This is currently unused, so to make the transformation
-						we discard the first 10 bytes below and then overwrite
-						the other 6 with ip/port.
-					*/
-					CMemFile mem_packet(packet+10,size-10);
-					// Change the ip and port while leaving the rest untouched
-					mem_packet.Seek(0,wxFromStart);
-					mem_packet.WriteUInt32(host);
-					mem_packet.WriteUInt16(port);
-					CPacket* response = new CPacket(mem_packet, OP_EMULEPROT, OP_REASKCALLBACKTCP);
-					AddDebugLogLineN( logClientUDP, "Client UDP socket: send OP_REASKCALLBACKTCP" );
-					theStats::AddUpOverheadFileRequest(response->GetPacketSize());
-					buddy->GetSocket()->SendPacket(response);
-				}
-			}
-			break;
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+	case OP_HOLEPUNCH:
+		theStats::AddDownOverheadOther(size);
+		if (size == 0) {
+			HandleLowIdHolePunch(host, port);
 		}
-		case OP_REASKFILEPING: {
-			AddDebugLogLineN( logClientUDP, "Client UDP socket: OP_REASKFILEPING" );
-			theStats::AddDownOverheadFileRequest(size);
-
-			CMemFile data_in(packet, size);
-			CMD4Hash reqfilehash = data_in.ReadHash();
-			CKnownFile* reqfile = theApp->sharedfiles->GetFileByID(reqfilehash);
-			bool bSenderMultipleIpUnknown = false;
-			CUpDownClient* sender = theApp->uploadqueue->GetWaitingClientByIP_UDP(host, port, true, &bSenderMultipleIpUnknown);
-
-			if (!reqfile) {
-				CPacket* response = new CPacket(OP_FILENOTFOUND,0,OP_EMULEPROT);
+		break;
+#endif
+	case OP_REASKCALLBACKUDP: {
+		AddDebugLogLineN(logClientUDP, "Client UDP socket; OP_REASKCALLBACKUDP");
+		theStats::AddDownOverheadOther(size);
+		CUpDownClient *buddy = theApp->clientlist->GetBuddy();
+		if (buddy) {
+			if (size < 17 || buddy->GetSocket() == NULL) {
+				break;
+			}
+			if (Kademlia::MatchesBuddyIdEitherLayout(packet, buddy->GetBuddyID())) {
+				/* The packet starts with a 16-byte key for the buddy. It is currently
+				   unused, so the transformation discards the first 10 bytes below and
+				   overwrites the other 6 with ip/port. */
+				CMemFile mem_packet(packet + 10, size - 10);
+				// Change the ip and port while leaving the rest untouched
+				mem_packet.Seek(0, wxFromStart);
+				mem_packet.WriteUInt32(host);
+				mem_packet.WriteUInt16(port);
+				CPacket *response =
+					new CPacket(mem_packet, OP_EMULEPROT, OP_REASKCALLBACKTCP);
+				AddDebugLogLineN(logClientUDP, "Client UDP socket: send OP_REASKCALLBACKTCP");
 				theStats::AddUpOverheadFileRequest(response->GetPacketSize());
-				if (sender) {
-					SendPacket(response, host, port, sender->ShouldReceiveCryptUDPPackets(), sender->GetUserHash().GetHash(), false, 0);
-				} else {
-					SendPacket(response, host, port, false, NULL, false, 0);
-				}
-
-				break;
+				buddy->GetSocket()->SendPacket(response);
 			}
+		}
+		break;
+	}
+	case OP_REASKFILEPING: {
+		AddDebugLogLineN(logClientUDP, "Client UDP socket: OP_REASKFILEPING");
+		theStats::AddDownOverheadFileRequest(size);
 
-			if (sender){
-				sender->CheckForAggressive();
+		// A reask always carries the 16-byte file hash. Log a shorter datagram here
+		// rather than through the reader's end-of-buffer exception.
+		if (size < 16) {
+			AddDebugLogLineN(logClientUDP,
+				CFormat("Client UDP socket: rejected short OP_REASKFILEPING (%u bytes) from "
+					"%s:%u") %
+					static_cast<unsigned>(size) % Uint32toStringIP(host) %
+					static_cast<unsigned>(port));
+			break;
+		}
 
-				//Make sure we are still thinking about the same file
-				if (reqfilehash == sender->GetUploadFileID()) {
-					sender->AddAskedCount();
-					sender->SetUDPPort(port);
-					sender->SetLastUpRequest();
+		CMemFile data_in(packet, size);
+		CMD4Hash reqfilehash = data_in.ReadHash();
+		CKnownFile *reqfile = theApp->sharedfiles->GetFileByID(reqfilehash);
+		bool bSenderMultipleIpUnknown = false;
+		CUpDownClient *sender = theApp->uploadqueue->GetWaitingClientByIP_UDP(
+			CNetworkAddress::FromIPv4NetworkOrderOrAbsent(host),
+			port,
+			true,
+			&bSenderMultipleIpUnknown);
 
-					if (sender->GetUDPVersion() > 3) {
-						sender->ProcessExtendedInfo(&data_in, reqfile);
-					} else  if (sender->GetUDPVersion() > 2) {
-						uint16 nCompleteCountLast = sender->GetUpCompleteSourcesCount();
-						uint16 nCompleteCountNew = data_in.ReadUInt16();
-						sender->SetUpCompleteSourcesCount(nCompleteCountNew);
-						if (nCompleteCountLast != nCompleteCountNew) {
-							reqfile->UpdatePartsInfo();
-						}
-					}
-
-					CMemFile data_out(128);
-					if(sender->GetUDPVersion() > 3) {
-						if (reqfile->IsPartFile()) {
-							static_cast<CPartFile*>(reqfile)->WritePartStatus(&data_out);
-						} else {
-							data_out.WriteUInt16(0);
-						}
-					}
-
-					data_out.WriteUInt16(sender->GetUploadQueueWaitingPosition());
-					CPacket* response = new CPacket(data_out, OP_EMULEPROT, OP_REASKACK);
-					theStats::AddUpOverheadFileRequest(response->GetPacketSize());
-					AddDebugLogLineN( logClientUDP, "Client UDP socket: OP_REASKACK to " + sender->GetFullIP());
-					SendPacket(response, host, port, sender->ShouldReceiveCryptUDPPackets(), sender->GetUserHash().GetHash(), false, 0);
-				} else {
-					AddDebugLogLineN( logClientUDP, "Client UDP socket; ReaskFilePing; reqfile does not match" );
-				}
+		if (!reqfile) {
+			CPacket *response = new CPacket(OP_FILENOTFOUND, 0, OP_EMULEPROT);
+			theStats::AddUpOverheadFileRequest(response->GetPacketSize());
+			if (sender) {
+				SendPacket(response,
+					host,
+					port,
+					sender->ShouldReceiveCryptUDPPackets(),
+					sender->GetUserHash().GetHash(),
+					false,
+					0);
 			} else {
-				if (!bSenderMultipleIpUnknown) {
-					if ((theStats::GetWaitingUserCount() + 50) > thePrefs::GetQueueSize()) {
-						CPacket* response = new CPacket(OP_QUEUEFULL,0,OP_EMULEPROT);
-						theStats::AddUpOverheadFileRequest(response->GetPacketSize());
-						SendPacket(response,host,port, false, NULL, false, 0); // we cannot answer this one encrypted since we dont know this client
-					}
-				} else {
-					AddDebugLogLineN(logClientUDP, CFormat("UDP Packet received - multiple clients with the same IP but different UDP port found. Possible UDP Portmapping problem, enforcing TCP connection. IP: %s, Port: %u") % Uint32toStringIP(host) % port);
-				}
+				SendPacket(response, host, port, false, NULL, false, 0);
 			}
+
 			break;
 		}
-		case OP_QUEUEFULL: {
-			AddDebugLogLineN( logClientUDP, "Client UDP socket: OP_QUEUEFULL" );
-			theStats::AddDownOverheadOther(size);
-			CUpDownClient* sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host,port);
-			if (sender) {
-				sender->SetRemoteQueueFull(true);
-				sender->UDPReaskACK(0);
-			}
-			break;
-		}
-		case OP_REASKACK: {
-			theStats::AddDownOverheadFileRequest(size);
-			CUpDownClient* sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host,port);
-			if (sender) {
-				CMemFile data_in(packet,size);
-				if ( sender->GetUDPVersion() > 3 ) {
-					sender->ProcessFileStatus(true, &data_in, sender->GetRequestFile());
-				}
-				uint16 nRank = data_in.ReadUInt16();
-				sender->SetRemoteQueueFull(false);
-				sender->UDPReaskACK(nRank);
-			}
-			break;
-		}
-		case OP_FILENOTFOUND: {
-			AddDebugLogLineN( logClientUDP, "Client UDP socket: OP_FILENOTFOUND" );
-			theStats::AddDownOverheadFileRequest(size);
-			CUpDownClient* sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host,port);
-			if (sender){
-				sender->UDPReaskFNF(); // may delete 'sender'!
-				sender = NULL;
-			}
-			break;
-		}
-		case OP_DIRECTCALLBACKREQ:
-		{
-			AddDebugLogLineN( logClientUDP, "Client UDP socket: OP_DIRECTCALLBACKREQ" );
-			theStats::AddDownOverheadOther(size);
-			if (!theApp->clientlist->AllowCallbackRequest(host)) {
-				AddDebugLogLineN(logClientUDP, "Ignored DirectCallback Request because this IP (" + Uint32toStringIP(host) + ") has sent too many requests within a short time");
+
+		if (sender) {
+			sender->CheckForAggressive();
+			if (sender->IsBanned()) {
+				// CheckForAggressive can call Ban() on score >= 10. Mirror the TCP
+				// file-request path at ClientTCPSocket.cpp:539 and short-circuit,
+				// so a freshly banned client cannot keep the seeder processing UDP
+				// file-info packets.
 				break;
 			}
-			// do we accept callbackrequests at all?
-			if (Kademlia::CKademlia::IsRunning() && Kademlia::CKademlia::IsFirewalled()) {
-				theApp->clientlist->AddTrackCallbackRequests(host);
-				CMemFile data(packet, size);
-				uint16_t remoteTCPPort = data.ReadUInt16();
-				CMD4Hash userHash(data.ReadHash());
-				uint8_t connectOptions = data.ReadUInt8();
-				CUpDownClient* requester = NULL;
-				CClientList::SourceList clients = theApp->clientlist->GetClientsByHash(userHash);
-				for (CClientList::SourceList::iterator it = clients.begin(); it != clients.end(); ++it) {
-					if ((host == 0 || it->GetIP() == host) && (remoteTCPPort == 0 || it->GetUserPort() == remoteTCPPort)) {
-						requester = it->GetClient();
+
+			// Make sure we are still thinking about the same file
+			if (reqfilehash == sender->GetUploadFileID()) {
+				sender->AddAskedCount();
+				sender->SetUDPPort(port);
+				sender->SetLastUpRequest();
+
+				if (sender->GetUDPVersion() > 3) {
+					sender->ProcessExtendedInfo(&data_in, reqfile);
+				} else if (sender->GetUDPVersion() > 2) {
+					// Legacy reask layout is file hash (16) + complete-source count (2).
+					if (size < 18) {
+						AddDebugLogLineN(logClientUDP,
+							CFormat("Client UDP socket: rejected short "
+								"OP_REASKFILEPING source count (%u bytes) "
+								"from %s:%u") %
+								static_cast<unsigned>(size) %
+								Uint32toStringIP(host) %
+								static_cast<unsigned>(port));
 						break;
 					}
+					uint16 nCompleteCountLast = sender->GetUpCompleteSourcesCount();
+					uint16 nCompleteCountNew = data_in.ReadUInt16();
+					sender->SetUpCompleteSourcesCount(nCompleteCountNew);
+					if (nCompleteCountLast != nCompleteCountNew) {
+						reqfile->UpdatePartsInfo();
+					}
 				}
-				if (requester == NULL) {
-					requester = new CUpDownClient(remoteTCPPort, host, 0, 0, NULL, true, true);
-					requester->SetUserHash(CMD4Hash(userHash));
-					theApp->clientlist->AddClient(requester);
+
+				CMemFile data_out(128);
+				if (sender->GetUDPVersion() > 3) {
+					reqfile->WritePartStatus(&data_out);
 				}
-				requester->SetConnectOptions(connectOptions, true, false);
-				requester->SetDirectUDPCallbackSupport(false);
-				requester->SetIP(host);
-				requester->SetUserPort(remoteTCPPort);
-				AddDebugLogLineN(logClientUDP, "Accepting incoming DirectCallback Request from " + Uint32toStringIP(host));
-				requester->TryToConnect();
+
+				data_out.WriteUInt16(sender->GetUploadQueueWaitingPosition());
+				CPacket *response = new CPacket(data_out, OP_EMULEPROT, OP_REASKACK);
+				theStats::AddUpOverheadFileRequest(response->GetPacketSize());
+				AddDebugLogLineN(logClientUDP,
+					"Client UDP socket: OP_REASKACK to " + sender->GetFullIP());
+				SendPacket(response,
+					host,
+					port,
+					sender->ShouldReceiveCryptUDPPackets(),
+					sender->GetUserHash().GetHash(),
+					false,
+					0);
 			} else {
-				AddDebugLogLineN(logClientUDP, "Ignored DirectCallback Request because we do not accept Direct Callbacks at all (" + Uint32toStringIP(host) + ")");
+				AddDebugLogLineN(logClientUDP,
+					"Client UDP socket; ReaskFilePing; reqfile does not match");
 			}
+		} else {
+			if (!bSenderMultipleIpUnknown) {
+				if ((theStats::GetWaitingUserCount() + 50) > thePrefs::GetQueueSize()) {
+					CPacket *response = new CPacket(OP_QUEUEFULL, 0, OP_EMULEPROT);
+					theStats::AddUpOverheadFileRequest(response->GetPacketSize());
+					SendPacket(response,
+						host,
+						port,
+						false,
+						NULL,
+						false,
+						0); // we cannot answer this one encrypted since we dont know
+						    // this client
+				}
+			} else {
+				AddDebugLogLineN(logClientUDP,
+					CFormat("UDP Packet received - multiple clients with the same IP but "
+						"different UDP port found. Possible UDP Portmapping problem, "
+						"enforcing TCP connection. IP: %s, Port: %u") %
+						Uint32toStringIP(host) % port);
+			}
+		}
+		break;
+	}
+	case OP_QUEUEFULL: {
+		AddDebugLogLineN(logClientUDP, "Client UDP socket: OP_QUEUEFULL");
+		theStats::AddDownOverheadOther(size);
+		CUpDownClient *sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host, port);
+		if (sender) {
+			sender->SetRemoteQueueFull(true);
+			sender->UDPReaskACK(0);
+		}
+		break;
+	}
+	case OP_REASKACK: {
+		theStats::AddDownOverheadFileRequest(size);
+		CUpDownClient *sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host, port);
+		if (sender) {
+			CMemFile data_in(packet, size);
+			if (sender->GetUDPVersion() > 3) {
+				sender->ProcessFileStatus(true, &data_in, sender->GetRequestFile());
+			}
+			if (data_in.GetAvailable() < 2) {
+				AddDebugLogLineN(logClientUDP,
+					CFormat("Client UDP socket: rejected OP_REASKACK without queue rank "
+						"from %s:%u") %
+						Uint32toStringIP(host) % static_cast<unsigned>(port));
+				break;
+			}
+			uint16 nRank = data_in.ReadUInt16();
+			sender->SetRemoteQueueFull(false);
+			sender->UDPReaskACK(nRank);
+			// UDP cannot carry the hashset request.
+			if (sender->GetRequestFile() && sender->GetRequestFile()->IsHashSetNeeded()) {
+				sender->AskAgainSoon();
+			}
+		}
+		break;
+	}
+	case OP_FILENOTFOUND: {
+		AddDebugLogLineN(logClientUDP, "Client UDP socket: OP_FILENOTFOUND");
+		theStats::AddDownOverheadFileRequest(size);
+		CUpDownClient *sender = theApp->downloadqueue->GetDownloadClientByIP_UDP(host, port);
+		if (sender) {
+			sender->UDPReaskFNF(); // may delete 'sender'!
+			sender = NULL;
+		}
+		break;
+	}
+	case OP_DIRECTCALLBACKREQ: {
+		AddDebugLogLineN(logClientUDP, "Client UDP socket: OP_DIRECTCALLBACKREQ");
+		theStats::AddDownOverheadOther(size);
+		if (!theApp->clientlist->AllowCallbackRequest(host)) {
+			AddDebugLogLineN(logClientUDP,
+				"Ignored DirectCallback Request because this IP (" + Uint32toStringIP(host) +
+					") has sent too many requests within a short time");
 			break;
 		}
-		default:
-			theStats::AddDownOverheadOther(size);
+		// do we accept callbackrequests at all?
+		if (Kademlia::CKademlia::IsRunning() && Kademlia::CKademlia::IsFirewalled()) {
+			theApp->clientlist->AddTrackCallbackRequests(host);
+			// Short requests consume the same per-address cooldown as parser failures.
+			// Layout is TCP port (2) + user hash (16) + connect options (1).
+			if (size < 19) {
+				AddDebugLogLineN(logClientUDP,
+					CFormat("Client UDP socket: rejected short "
+						"OP_DIRECTCALLBACKREQ (%u bytes) from %s:%u") %
+						static_cast<unsigned>(size) % Uint32toStringIP(host) %
+						static_cast<unsigned>(port));
+				break;
+			}
+			CMemFile data(packet, size);
+			uint16_t remoteTCPPort = data.ReadUInt16();
+			CMD4Hash userHash(data.ReadHash());
+			uint8_t connectOptions = data.ReadUInt8();
+			CUpDownClient *requester = NULL;
+			CClientList::SourceList clients = theApp->clientlist->GetClientsByHash(userHash);
+			for (CClientList::SourceList::iterator it = clients.begin(); it != clients.end();
+				++it) {
+				if ((host == 0 || it->GetIP() == host) &&
+					(remoteTCPPort == 0 || it->GetUserPort() == remoteTCPPort)) {
+					requester = it->GetClient();
+					break;
+				}
+			}
+			if (requester == NULL) {
+				requester = new CUpDownClient(remoteTCPPort, host, 0, 0, NULL, true, true);
+				requester->SetUserHash(CMD4Hash(userHash));
+				theApp->clientlist->AddClient(requester);
+			}
+			requester->SetConnectOptions(connectOptions, true, false);
+			requester->SetDirectUDPCallbackSupport(false);
+			requester->SetIP(host);
+			requester->SetUserPort(remoteTCPPort);
+			AddDebugLogLineN(logClientUDP,
+				"Accepting incoming DirectCallback Request from " + Uint32toStringIP(host));
+			requester->TryToConnect();
+		} else {
+			AddDebugLogLineN(logClientUDP,
+				"Ignored DirectCallback Request because we do not accept Direct Callbacks at "
+				"all (" +
+					Uint32toStringIP(host) + ")");
+		}
+		break;
+	}
+	default:
+		theStats::AddDownOverheadOther(size);
 	}
 }
 // File_checked_for_headers

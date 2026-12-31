@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,44 +26,34 @@
 #ifndef OTHERFUNCTIONS_H
 #define OTHERFUNCTIONS_H
 
-#include <wx/intl.h>		// Needed for wxLANGUAGE_ constants
+#include <common/Format.h>    // Needed for CFormat
+#include "NetworkFunctions.h" // Needed for Uint32toStringIP
+#include <wx/datetime.h>      // Needed for wxDateTime
+#include <wx/intl.h>          // Needed for wxLANGUAGE_ constants
 
-#include "Types.h"		// Needed for uint16, uint32 and uint64
-#include "Preferences.h"	// Needed for AllCategoryFilter enumeration
-#include "MD4Hash.h"		// Needed for CMD4Hash
+#include "Types.h"       // Needed for uint16, uint32 and uint64
+#include "Preferences.h" // Needed for AllCategoryFilter enumeration
+#include "MD4Hash.h"     // Needed for CMD4Hash
 
-#include <algorithm>		// Needed for std::for_each	// Do_not_auto_remove (mingw-gcc-3.4.5)
-
+#include <algorithm> // Needed for std::for_each	// Do_not_auto_remove (mingw-gcc-3.4.5)
 
 class CPath;
 
-
-/**
- * Helper function.
- *
- * @param ArgA The base value.
- * @param ArgB The value to compare ArgA against.
- * @return See below.
- *
- * Use this function to safely compare two arguments of a type that supports
- * the "<" operator. It works like strcmp and returns a negative value if ArgA
- * is less than ArgB, zero if ArgA is equal to ArgB and a positive value if
- * ArgA is greater than ArgB.
- */
-template <class TYPE>
-int CmpAny(const TYPE& ArgA, const TYPE& ArgB)
+/// Compares two values of a type supporting "<", like strcmp: negative if @a ArgA is less than @a
+/// ArgB, zero if equal, positive if greater.
+template <class TYPE> int CmpAny(const TYPE &ArgA, const TYPE &ArgB)
 {
-	if ( ArgA < ArgB ) {
+	if (ArgA < ArgB) {
 		return -1;
-	} else if ( ArgB < ArgA ) {
-		return  1;
+	} else if (ArgB < ArgA) {
+		return 1;
 	} else {
-		return  0;
+		return 0;
 	}
 }
 
 //! Overloaded version of CmpAny for use with wxStrings.
-inline int CmpAny(const wxString& ArgA, const wxString& ArgB)
+inline int CmpAny(const wxString &ArgA, const wxString &ArgB)
 {
 	if (ArgA.IsEmpty() && !ArgB.IsEmpty()) {
 		return -1;
@@ -72,26 +62,19 @@ inline int CmpAny(const wxString& ArgA, const wxString& ArgB)
 	} else if (ArgA.IsEmpty() && ArgB.IsEmpty()) {
 		return 0;
 	} else {
-		return ArgA.CmpNoCase( ArgB );
+		return ArgA.CmpNoCase(ArgB);
 	}
 }
 
 //! Overloaded version of CmpAny for use with C-Strings (Unicoded).
-inline int CmpAny(const wxChar* ArgA, const wxChar* ArgB)
+inline int CmpAny(const wxChar *ArgA, const wxChar *ArgB)
 {
-	return CmpAny(wxString( ArgA ), wxString( ArgB ));
+	return CmpAny(wxString(ArgA), wxString(ArgB));
 }
 
-
-/**
- * Removes the first instance of a value from a STL-like list: list, vector or deque.
- *
- * @param list The list to manipulate.
- * @param item The value to search for and remove.
- * @return The number of instances removed.
- */
-template <typename LIST, typename ITEM>
-unsigned int EraseFirstValue( LIST& list, const ITEM& item )
+/// Removes the first instance of @a item from a STL-like list, vector or deque. Returns how many
+/// were removed.
+template <typename LIST, typename ITEM> unsigned int EraseFirstValue(LIST &list, const ITEM &item)
 {
 	typename LIST::iterator it = list.begin();
 
@@ -106,23 +89,16 @@ unsigned int EraseFirstValue( LIST& list, const ITEM& item )
 	return false;
 }
 
-
-/**
- * Removes all instances of a value from a STL-like list: list, vector or deque.
- *
- * @param list The list to manipulate.
- * @param item The value to search for and remove.
- * @return The number of instances removed.
- */
-template <typename LIST, typename ITEM>
-unsigned int EraseValue( LIST& list, const ITEM& item )
+/// Removes every instance of @a item from a STL-like list, vector or deque. Returns how many were
+/// removed.
+template <typename LIST, typename ITEM> unsigned int EraseValue(LIST &list, const ITEM &item)
 {
 	typename LIST::iterator it = list.begin();
 	unsigned int count = 0;
 
-	for ( ; it != list.end(); ) {
-		if ( *it == item ) {
-			it = list.erase( it );
+	for (; it != list.end();) {
+		if (*it == item) {
+			it = list.erase(it);
 			count++;
 		} else {
 			++it;
@@ -132,27 +108,21 @@ unsigned int EraseValue( LIST& list, const ITEM& item )
 	return count;
 }
 
-
 //! Used by DeleteContents
 struct SDoDelete
 {
 	// Used for lists, vectors, deques, etc.
-	template <typename TYPE>
-	void operator()(TYPE* ptr) {
-		delete ptr;
-	}
+	template <typename TYPE> void operator()(TYPE *ptr) { delete ptr; }
 
 	// Used for maps, hashmaps, rangemaps, etc.
-	template <typename FIRST, typename SECOND>
-	void operator()(const std::pair<FIRST, SECOND>& pair) {
+	template <typename FIRST, typename SECOND> void operator()(const std::pair<FIRST, SECOND> &pair)
+	{
 		delete pair.second;
 	}
 };
 
-
 /** Frees the contents of a list or map like stl container, clearing it afterwards. */
-template <typename STL_CONTAINER>
-void DeleteContents(STL_CONTAINER& container)
+template <typename STL_CONTAINER> void DeleteContents(STL_CONTAINER &container)
 {
 	// Ensure that the actual container wont contain dangling pointers during
 	// this operation, to ensure that the destructors can't access them.
@@ -162,67 +132,33 @@ void DeleteContents(STL_CONTAINER& container)
 	std::for_each(copy.begin(), copy.end(), SDoDelete());
 }
 
-
-/**
- * Copies elements from the range [first, first + n) to the range [result, result + n).
- */
+/// Copies elements from [first, first + n) to [result, result + n).
 template <class InputIterator, class OutputIterator>
 OutputIterator STLCopy_n(InputIterator first, size_t n, OutputIterator result)
 {
 	return std::copy(first, first + n, result);
 }
 
+/// Accesses a child of the calling widget, replacing wxStaticCast(FindWindow(<IdOrName>), <type>).
+/// Shorter, and the dynamic_cast reports a widget that changed type instead of quietly handing back
+/// a bad pointer.
+#define CastChild(IdOrName, type) dynamic_cast<type *>(FindWindow(IdOrName))
 
-/**
- * Helperfunction for accessing a child of the calling widget.
- *
- * @param IdOrName The ID or the Name of the widget to find.
- * @param type The widget-type to cast the found widget to.
- *
- * Use this function as a replacement for the following constructs:
- *  - wxStaticCast( FindWindow( <IdOrName> ), <type> )
- *  - (<type>*)FindWindow( <IdOrName> )
- *
- * It has the advantage of validating the cast in debug builds and being much
- * shorter than than manually typing wxStaticCast + FindWindow. This mean that
- * we will be alerted in case of widget changing type, instead of getting just
- * getting bad mojo due to casting a pointer to the wrong type.
- */
-#define CastChild( IdOrName, type )			dynamic_cast<type*>( FindWindow( IdOrName ) )
+/// Accesses any widget's child by ID; @a parent NULL searches from the top. @see CastChild()
+#define CastByID(ID, parent, type) dynamic_cast<type *>(wxWindow::FindWindowById((ID), (parent)))
 
-
-/**
- * Helperfunction for accessing the child of a any widget by ID.
- *
- * @param ID The ID of the widget to find.
- * @param parent The parent of the widget to find, or NULL to search from the top.
- * @param type The type to cast the widget to.
- *
- * @see CastChild()
- */
-#define CastByID( ID, parent, type )		dynamic_cast<type*>( wxWindow::FindWindowById( (ID), (parent) ) )
-
-
-/**
- * Helperfunction for accessing the child of a any widget by Name.
- *
- * @param Name The Name of the widget to find.
- * @param parent The parent of the widget to find, or NULL to search from the top.
- * @param type The type to cast the widget to.
- *
- * @see CastChild()
- */
-#define CastByName( Name, parent, type )	dynamic_cast<type*>( wxWindow::FindWindowByName( (Name), (parent) ) )
-
+/// Accesses any widget's child by Name; @a parent NULL searches from the top. @see CastChild()
+#define CastByName(Name, parent, type) dynamic_cast<type *>(wxWindow::FindWindowByName((Name), (parent)))
 
 // From Gnucleus project [found by Tarod]
 // Base16/Base32/Base64 Encode/Decode functions
-wxString EncodeBase16(const unsigned char* buffer, unsigned int bufLen);
+wxString EncodeBase16(const unsigned char *buffer, unsigned int bufLen);
 unsigned int DecodeBase16(const wxString &base16Buffer, unsigned int base16BufLen, unsigned char *buffer);
-wxString EncodeBase32(const unsigned char* buffer, unsigned int bufLen);
+wxString EncodeBase32(const unsigned char *buffer, unsigned int bufLen);
 unsigned int DecodeBase32(const wxString &base32Buffer, unsigned int base32BufLen, unsigned char *buffer);
-wxString EncodeBase64(const char* buffer, unsigned int bufLen);
+wxString EncodeBase64(const char *buffer, unsigned int bufLen);
 unsigned int DecodeBase64(const wxString &base64Buffer, unsigned int base64BufLen, unsigned char *buffer);
+void SetBase64Header(const wxString &header);
 
 // Converts the number of bytes to human readable form.
 wxString CastItoXBytes(uint64 count);
@@ -230,31 +166,67 @@ wxString CastItoXBytes(uint64 count);
 wxString CastItoIShort(uint64 number);
 // Converts a number of bytes to a human readable speed value.
 wxString CastItoSpeed(uint32 bytes);
+// Media bitrate for display, from kilobits (1000 bits) per second.
+wxString CastItoBitrate(uint32 kbps);
 // Converts an amount of seconds to human readable time.
 wxString CastSecondsToHM(uint32 seconds, uint16 msecs = 0);
+/**
+ * Punctuation for a "label: value" pair, applied to an already-translated label.
+ *
+ * Where the colon sits is a property of the language, not of the layout: Russian typography forbids
+ * a space before it, French requires one. Building the string in C++ ("label" + ": ") puts that
+ * choice out of a translator's reach (amule-org/amule#1294). One catalog entry settles the
+ * convention for every label at once, and lets the bare label stay shared with the list columns and
+ * menus that already translate it, rather than each dialog minting a colon-suffixed twin.
+ */
+wxString LabelWithColon(const wxString &label);
+
+/**
+ * A timestamp written the way the user's locale writes one.
+ *
+ * "%x %X", so the day/month order, the separators and the 12- or 24-hour clock all come from
+ * LC_TIME rather than from us. Every timestamp the interface shows goes through here, so the
+ * choice is made once instead of per call site -- which is how they came to disagree with each
+ * other (amule-org/amule#925).
+ *
+ * Not for the log or for anything on the wire. An ISO 8601 stamp sorts lexicographically, cannot
+ * be read day-first or month-first by mistake and survives being pasted into a bug report by
+ * someone in another locale, all of which matter more there than looking familiar does.
+ */
+wxString FormatLocalDateTime(const wxDateTime &when);
+// Date-only form of the above, for a column too narrow to carry both.
+wxString FormatLocalDate(const wxDateTime &when);
+//! Codec id to its display label, e.g. "h264" to "H.264". Thin wrapper over
+//! MediaCodecLabel() (common/MediaCodecName.h), which amuleapi calls directly.
+wxString FormatMediaCodec(const wxString &raw);
 // Returns the amount of Bytes the provided size-type represents
 uint32 GetTypeSize(uint8 type);
 // Returns the string associated with a file-rating value.
 wxString GetRateString(uint16 rate);
 
-
 // The following functions are used to identify and/or name the type of a file
-enum FileType { ftAny, ftVideo, ftAudio, ftArchive, ftCDImage, ftPicture, ftText, ftProgram };
+enum FileType
+{
+	ftAny,
+	ftVideo,
+	ftAudio,
+	ftArchive,
+	ftCDImage,
+	ftPicture,
+	ftText,
+	ftProgram
+};
 // Examins a filename and returns the enumerated value associated with it, or ftAny if unknown extension
-FileType GetFiletype(const CPath& filename);
+FileType GetFiletype(const CPath &filename);
 // Returns the description of a filetype: Movies, Audio, Pictures and so on...
 wxString GetFiletypeDesc(FileType type, bool translated = true);
 // Shorthand for GetFiletypeDesc(GetFiletype(filename))
-wxString GetFiletypeByName(const CPath& filename, bool translated = true);
-
+wxString GetFiletypeByName(const CPath &filename, bool translated = true);
 
 // Returns the name associated with a category value.
 wxString GetCatTitle(AllCategoryFilter cat);
 
-
-///////////////////////////////////////////////////////////////////////////////
 // ED2K File Type
-//
 
 enum EED2KFileType
 {
@@ -271,149 +243,157 @@ enum EED2KFileType
 class EED2KFileTypeClass
 {
 public:
-	EED2KFileTypeClass()
-	{
-		s_t = ED2KFT_ANY;
-	}
-	EED2KFileTypeClass(EED2KFileType t)
-	{
-		s_t = t;
-	}
-	EED2KFileType GetType() const
-	{
-		return s_t;
-	}
+	EED2KFileTypeClass() { s_t = ED2KFT_ANY; }
+	EED2KFileTypeClass(EED2KFileType t) { s_t = t; }
+	EED2KFileType GetType() const { return s_t; }
 
 private:
 	EED2KFileType s_t;
 };
 
-EED2KFileType GetED2KFileTypeID(const CPath& fileName);
+EED2KFileType GetED2KFileTypeID(const CPath &fileName);
+
+//! True when a file's name marks it as something ffprobe could extract media metadata from -- audio
+//! or video by extension.
+//!
+//! Lives in muleappcommon because the core and the GUI must agree on it: the scheduler uses it to
+//! decide what to probe, and the shared-files view to decide whether to offer the action at all.
+//! Two copies of the rule would eventually disagree, and the symptom would be a menu entry that is
+//! enabled and silently does nothing.
+//!
+//! Says nothing about whether the file is COMPLETE. An in-progress download is in the shared list
+//! as a partfile with nothing readable on disk, and callers test that separately.
+bool IsMediaProbeCandidate(const CPath &fileName);
+//! False for formats that are already compressed, where zlib saves almost nothing on upload.
+bool IsUploadCompressible(const CPath &fileName);
 wxString GetED2KFileTypeSearchTerm(EED2KFileType iFileID);
-wxString GetFileTypeByName(const CPath& fileName);
+wxString GetFileTypeByName(const CPath &fileName);
 EED2KFileType GetED2KFileTypeSearchID(EED2KFileType iFileID);
 ///////////////////////////////////////////////////////////////////////////////
 
-// md4cmp -- replacement for memcmp(hash1,hash2,16)
-// Like 'memcmp' this function returns 0, if hash1==hash2, and !0, if hash1!=hash2.
-// NOTE: Do *NOT* use that function for determining if hash1<hash2 or hash1>hash2.
-inline int md4cmp(const void* hash1, const void* hash2)
+// md4cmp -- replacement for memcmp(hash1, hash2, 16): 0 if equal, non-zero otherwise. Do NOT use it
+// to decide whether hash1 < hash2.
+inline int md4cmp(const void *hash1, const void *hash2)
 {
 	return memcmp(hash1, hash2, 16);
 }
 
-
 // md4clr -- replacement for memset(hash,0,16)
-inline void md4clr(void* hash)
+inline void md4clr(void *hash)
 {
 	memset(hash, 0, 16);
 }
 
-
 // md4cpy -- replacement for memcpy(dst,src,16)
-inline void md4cpy(void* dst, const void* src)
+inline void md4cpy(void *dst, const void *src)
 {
 	memcpy(dst, src, 16);
 }
 
-
 // DumpMem ... Dumps mem ;)
-wxString DumpMemToStr(const void *buff, int n, const wxString& msg = "", bool ok = true);
-void DumpMem(const void *buff, int n, const wxString& msg = "", bool ok = true);
+wxString DumpMemToStr(const void *buff, int n, const wxString &msg = "", bool ok = true);
+void DumpMem(const void *buff, int n, const wxString &msg = "", bool ok = true);
 void DumpMem_DW(const uint32 *ptr, int count);
 
 // Returns special source ID for GUI.
 // It's actually IP<<16+Port
-#define GUI_ID(x,y) (uint64)((((uint64)x)<<16) + (uint64)y)
+#define GUI_ID(x, y) (uint64)((((uint64)x) << 16) + (uint64)y)
 // And so...
 #define PORT_FROM_GUI_ID(x) (x & 0xFFFF)
 #define IP_FROM_GUI_ID(x) (x >> 16)
 
-
-
-inline long int make_full_ed2k_version(int a, int b, int c) {
+inline long int make_full_ed2k_version(int a, int b, int c)
+{
 	return ((a << 17) | (b << 10) | (c << 7));
 }
 
+// Outcome of comparing the latest published release against this build.
+struct CVersionCompareResult
+{
+	enum State
+	{
+		ParseError, // tag_name missing or unparseable
+		UpToDate,   // running version is >= the latest release
+		Outdated,   // a newer release exists
+	} state = ParseError;
+
+	// Parsed components of the latest release tag (0 on ParseError).
+	long major = 0;
+	long minor = 0;
+	long update = 0;
+	// "major.minor.update" convenience string; empty on ParseError.
+	wxString latest;
+};
+
+// Parse the `tag_name` from a GitHub /releases/latest JSON body and compare it against this
+// binary's compiled VERSION_MJR/MIN/UPDATE. Pure and wxBase-only (no GUI, no preferences), so the
+// daemon check (CamuleApp::CheckNewVersion), the GUI check (CVersionCheck) and amuleapi all share
+// one implementation.
+CVersionCompareResult CompareLatestReleaseVersion(const wxString &json);
 
 wxString GetConfigDir(const wxString &configFile);
 
-
-/**
- * Adds aMule's custom languages to db.
- */
+/// Adds aMule's custom languages to db.
 void InitCustomLanguages();
 
-/**
- * Initializes locale
- */
-void InitLocale(wxLocale& locale, int language);
+/// Initializes the locale.
+void InitLocale(wxLocale &locale, int language);
 
-/**
- * Converts a string locale definition to a wxLANGUAGE id.
- */
-int StrLang2wx(const wxString& language);
+/// Converts a string locale definition to a wxLANGUAGE id.
+int StrLang2wx(const wxString &language);
 
-/**
- * Converts a wxLANGUAGE id to a string locale name.
- */
+/// Converts a wxLANGUAGE id to a string locale name.
 wxString wxLang2Str(const int lang);
 
-/**
- * Generate MD5Hash of prompt input
- */
+/// Generates the MD5 hash of prompted input.
 CMD4Hash GetPassword(bool allowEmptyPassword = false);
-
 
 #if wxUSE_THREADS
 
 #include <wx/thread.h>
 
 /**
- * Automatically unlocks a mutex on construction and locks it on destruction.
- *
- * This class is the complement of wxMutexLocker.  It is intended to be used
- * when a mutex, which is locked for a period of time, needs to be
- * temporarily unlocked for a bit.  For example:
+ * Unlocks a mutex on construction and locks it on destruction: the complement of wxMutexLocker,
+ * for temporarily releasing a mutex held across a longer span.
  *
  *	wxMutexLocker lock(mutex);
- *
- *	// ... do stuff that requires that the mutex is locked ...
- *
+ *	// ... work that needs the mutex locked ...
  *	{
  *		CMutexUnlocker unlocker(mutex);
- *		// ... do stuff that requires that the mutex is unlocked ...
+ *		// ... work that needs it unlocked ...
  *	}
- *
- *	// ... do more stuff that requires that the mutex is locked ...
- *
+ *	// ... more work that needs it locked ...
  */
 class CMutexUnlocker
 {
 public:
-    // unlock the mutex in the ctor
-    CMutexUnlocker(wxMutex& mutex)
-        : m_isOk(false), m_mutex(mutex)
-        { m_isOk = ( m_mutex.Unlock() == wxMUTEX_NO_ERROR ); }
+	// unlock the mutex in the ctor
+	CMutexUnlocker(wxMutex &mutex)
+	: m_isOk(false)
+	, m_mutex(mutex)
+	{
+		m_isOk = (m_mutex.Unlock() == wxMUTEX_NO_ERROR);
+	}
 
-    // returns true if mutex was successfully unlocked in ctor
-    bool IsOk() const
-        { return m_isOk; }
+	// returns true if mutex was successfully unlocked in ctor
+	bool IsOk() const { return m_isOk; }
 
-    // lock the mutex in dtor
-    ~CMutexUnlocker()
-        { if ( IsOk() ) m_mutex.Lock(); }
+	// lock the mutex in dtor
+	~CMutexUnlocker()
+	{
+		if (IsOk())
+			m_mutex.Lock();
+	}
 
 private:
-    // no assignment operator nor copy ctor
-    CMutexUnlocker(const CMutexUnlocker&);
-    CMutexUnlocker& operator=(const CMutexUnlocker&);
+	// no assignment operator nor copy ctor
+	CMutexUnlocker(const CMutexUnlocker &);
+	CMutexUnlocker &operator=(const CMutexUnlocker &);
 
-    bool     m_isOk;
-    wxMutex& m_mutex;
+	bool m_isOk;
+	wxMutex &m_mutex;
 };
 #endif /* wxUSE_THREADS */
-
 
 #endif // OTHERFUNCTIONS_H
 // File_checked_for_headers

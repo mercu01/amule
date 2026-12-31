@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Marcelo Roberto Jimenez ( phoenix@amule.org )
-// Copyright (c) 2006-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,41 +23,31 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #ifndef UPNPCOMPATIBILITY_H
 #define UPNPCOMPATIBILITY_H
-
 
 #include <upnp.h>
 #include <upnptools.h>
 
-
 #include <sstream>
 
+#include <common/MuleDebug.h>       // for CMuleException::
+#include <common/StringFunctions.h> // for char2unicode()
 
-#include <common/MuleDebug.h>		// for CMuleException::
-#include <common/StringFunctions.h>	// for char2unicode()
-
-
-#include "Logger.h"				// for Add(Debug)LogLineM()
-
+#include "Logger.h" // for Add(Debug)LogLineM()
 
 class CUPnPException : public CMuleException
 {
 public:
-	CUPnPException(const std::ostringstream& msg)
-	:
-	CMuleException(
-		"CUPnPException",
-		wxString(char2unicode(msg.str().c_str()))) {}
+	CUPnPException(const std::ostringstream &msg)
+	: CMuleException("CUPnPException", wxString(char2unicode(msg.str().c_str())))
+	{
+	}
 };
-
 
 // There is no need to create mutex/mutex locker classes using ithread.h
 // because wx already has them.
 #define CUPnPMutex wxMutex
 #define CUPnPMutexLocker wxMutexLocker
 
-
 #endif // UPNPCOMPATIBILITY_H
-

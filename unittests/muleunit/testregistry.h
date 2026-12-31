@@ -1,7 +1,7 @@
 //
 // MuleUnit: A minimalistic C++ Unit testing framework based on EasyUnit.
 //
-// Copyright (c) 2005-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2004-2011 Barthelemy Dagenais ( barthelemy@prologique.com )
 //
 // This library is free software; you can redistribute it and/or
@@ -19,7 +19,6 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #ifndef TESTREGISTRY_H
 #define TESTREGISTRY_H
 
@@ -27,18 +26,14 @@
 
 namespace muleunit
 {
-	class Test;
-	class TestCase;
+class Test;
+class TestCase;
 
-
-typedef std::list<TestCase*> TestCaseList;
-
+typedef std::list<TestCase *> TestCaseList;
 
 /**
- * The TestRegistry is the main class used to register all tests,
- * and create appropriate TestCase. It can then be used to run
- * tests and print results. All methods that should be used by
- * the user are static.
+ * Registers all tests and creates the appropriate TestCase, then runs the tests and prints results.
+ * Every method a user should call is static.
  */
 class TestRegistry
 {
@@ -47,28 +42,24 @@ public:
 	~TestRegistry();
 
 	/**
-	 * Add a test in the registry. If the previous TestCase was not the same
-	 * as the one of the current test, a new TestCase is created.
-	 *
+	 * Add a test to the registry. A new TestCase is created when the previous one differs from
+	 * this test's.
 	 * @param test Test to be added
 	 */
 	static void addTest(Test *test);
 
 	/**
-	 * Runs all added tests and prints the results.
-	 *
-	 * @return False if there were failures.
+	 * Runs all added tests and prints the results. @return False if there were failures.
 	 */
 	static bool runAndPrint();
 
 private:
-	static TestRegistry& instance();
+	static TestRegistry &instance();
 	void add(Test *test);
 
 	bool runTests();
 	TestCaseList m_testCases;
 };
 
-} // MuleUnit ns
+} // namespace muleunit
 #endif // TESTREGISTRY_H
-

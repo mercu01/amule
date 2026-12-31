@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -25,24 +25,25 @@
 #ifndef RANDOMFUNCTIONS_H
 #define RANDOMFUNCTIONS_H
 
-#include "Types.h"			// Needed for uint16, uint32 and uint64
-#include "kademlia/utils/UInt128.h"	// Needed for CUInt128
+#include "Types.h"                  // Needed for uint16, uint32 and uint64
+#include "kademlia/utils/UInt128.h" // Needed for CUInt128
 
-namespace CryptoPP {
-	class AutoSeededRandomPool;
+namespace CryptoPP
+{
+class AutoSeededRandomPool;
 }
-const CryptoPP::AutoSeededRandomPool& GetRandomPool();
+const CryptoPP::AutoSeededRandomPool &GetRandomPool();
 
-/*
- * Random numbers generation
- */
+/* Random numbers generation */
 
 uint8_t GetRandomUint8();
 uint16_t GetRandomUint16();
 uint32_t GetRandomUint32();
 uint64_t GetRandomUint64();
-namespace Kademlia {
-	CUInt128 GetRandomUint128();
+void GetRandomBlock(uint8_t *buffer, size_t length);
+namespace Kademlia
+{
+CUInt128 GetRandomUint128();
 }
 
 #endif // RANDOMFUNCTIONS_H

@@ -26,6 +26,7 @@ on:
     paths:
       - 'packaging/**'
       - '.github/workflows/packaging.yml'
+      - '.github/workflows/flatpak-smoke.yml'
       - 'src/**'
       - 'CMakeLists.txt'
       - 'cmake/**'
@@ -36,7 +37,17 @@ on:
           Comma-separated list of platform tracks to run.
           Default empty = run all. Useful during iteration to focus
           on the failing tracks without paying for the green ones.
-          Valid: appimage, flatpak, macos, windows.
+          Valid: appimage, flatpak, macos, windows, linux-static.
+        required: false
+        type: string
+        default: ''
+      flatpak_smoke:
+        description: Run X11 and GNOME/KDE Wayland GUI smoke tests (select only=flatpak).
+        required: false
+        type: boolean
+        default: false
+      flatpak_smoke_run_id:
+        description: Optional Packaging run ID to reuse its x86_64 bundle instead of rebuilding.
         required: false
         type: string
         default: ''
@@ -51,6 +62,38 @@ on:
 
 permissions:
   contents: read
+  # cache-save-newest lists the repository's caches and deletes the generations
+  # its save replaces.
+  actions: write
+
+# ccache wiring. Every compile job (appimage / flatpak / macos / windows-
+# zip) installs ccache and persists its cache across runs via
+# actions/cache. CMakeLists.txt auto-detects ccache and wraps cmake's
+# CMAKE_<LANG>_COMPILER_LAUNCHER; with the cache warm, the second build
+# of the same arch on the same branch skips most of the compile step.
+#
+# Skipped on workflow_call (release.yml tag builds) so the release
+# artifact set is always produced from a cold compile -- belt-and-
+# suspenders against any "could ccache be lying to me" worry on a binary
+# that's about to ship. PR / branch / dispatch runs use the cache.
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+
+# Runner versions here are compatibility decisions, not drift, and each job's is
+# different on purpose. Do not harmonise them:
+#
+#   appimage      ubuntu-22.04  an AppImage links the host glibc, so this runner sets
+#                               the OLDEST system the artifact runs on. Bumping it
+#                               raises that floor and strands users.
+#   linux-static  ubuntu-22.04  builds inside Alpine, host barely matters.
+#   flatpak       ubuntu-24.04  needs appstream 1.0+ for appstream-compose, absent on 22.04.
+#   macos-build   macos-15      the SDK the shipped .app is built against, and the
+#                               Intel leg needs Rosetta on the runner.
+#   windows       windows-2025 / windows-11-arm
+#
+# release.yml's own jobs are a different matter: they ship nothing that links against
+# the runner, so they all sit on one current image.
 
 jobs:
 
@@ -71,17 +114,89 @@ jobs:
           - { arch: aarch64, runs-on: ubuntu-22.04-arm }
     runs-on: ${{ matrix.runs-on }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # for git describe in build.sh
+      - name: Install ccache
+        if: github.event_name != 'workflow_call'
+        run: sudo apt-get update && sudo apt-get install -y ccache
+      - name: Restore ccache
+        if: github.event_name != 'workflow_call'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-appimage-${{ matrix.arch }}-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+          restore-keys: ${{ runner.os }}-appimage-${{ matrix.arch }}-ccache-
+      - name: Zero ccache stats
+        if: github.event_name != 'workflow_call'
+        run: ccache --zero-stats
+      # buildx + a gha layer cache for the image build, matching the static
+      # track. wxWidgets is compiled inside the image, so ccache never sees
+      # it; without this every run rebuilds it from scratch.
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
       - name: Build AppImage
+        env:
+          APPIMAGE_CACHE_SCOPE: ${{ github.event_name != 'workflow_call' && format('appimage-{0}', matrix.arch) || '' }}
         run: packaging/linux/build.sh appimage
       - name: Validate via cross-distro Docker matrix
         run: packaging/linux/build.sh validate
+      - name: Save ccache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-appimage-${{ matrix.arch }}-ccache-${{ github.run_id }}
+      - name: ccache stats
+        if: always() && github.event_name != 'workflow_call'
+        run: ccache --show-stats
       - uses: actions/upload-artifact@v7
         with:
           name: appimage-${{ matrix.arch }}
-          path: dist/aMule-*-${{ matrix.arch }}.AppImage
+          path: dist/aMule-*-Linux-*.AppImage
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # Linux — fully static amuled/amulecmd/amuleapi (musl/Alpine) on
+  # x86_64 + aarch64 native runners. Self-contained binaries with no
+  # runtime shared-library deps, for containers / minimal / musl hosts.
+  # See packaging/docker/Dockerfile.static-daemon.
+  # ------------------------------------------------------------------
+  linux-static:
+    name: Linux static (${{ matrix.arch }})
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.only == '' ||
+      contains(inputs.only, 'linux-static')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runs-on: ubuntu-22.04 }
+          - { arch: aarch64, runs-on: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # git describe for the version string
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # STATIC_CACHE_SCOPE turns on buildx's gha layer cache (the ccache
+      # analogue for this track): the dep layers (Crypto++ / wxWidgets /
+      # pupnp / apk) persist across runs, so only the aMule compile re-runs
+      # on a src change. Empty on workflow_call (release.yml tag builds) so
+      # the shipped binaries always come from a cold compile.
+      - name: Build static tarball
+        env:
+          STATIC_CACHE_SCOPE: ${{ github.event_name != 'workflow_call' && format('linux-static-{0}', matrix.arch) || '' }}
+        run: packaging/linux/build.sh static
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-static-${{ matrix.arch }}
+          path: dist/aMule-*-Linux-*-static.tar.gz
           if-no-files-found: error
 
   # ------------------------------------------------------------------
@@ -90,9 +205,10 @@ jobs:
   flatpak:
     name: Flatpak (${{ matrix.arch }})
     if: >-
-      github.event_name != 'workflow_dispatch' ||
+      (github.event_name != 'workflow_dispatch' ||
       inputs.only == '' ||
-      contains(inputs.only, 'flatpak')
+      contains(inputs.only, 'flatpak')) &&
+      !(github.event_name == 'workflow_dispatch' && inputs.flatpak_smoke && inputs.flatpak_smoke_run_id != '')
     strategy:
       fail-fast: false
       matrix:
@@ -105,12 +221,10 @@ jobs:
         # Host glibc doesn't matter for Flatpak builds (output runs
         # inside the GNOME Platform sandbox), so bumping the runner
         # has no compat downside, unlike the AppImage matrix.
-        include:
-          - { arch: x86_64,  runs-on: ubuntu-24.04 }
-          - { arch: aarch64, runs-on: ubuntu-24.04-arm }
+        include: ${{ fromJSON(inputs.flatpak_smoke && '[{"arch":"x86_64","runs-on":"ubuntu-24.04"}]' || '[{"arch":"x86_64","runs-on":"ubuntu-24.04"},{"arch":"aarch64","runs-on":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.runs-on }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install flatpak + flatpak-builder + GNOME runtime
@@ -125,13 +239,58 @@ jobs:
           flatpak install --user --noninteractive flathub \
               "org.gnome.Platform//${GNOME_RUNTIME_VERSION}" \
               "org.gnome.Sdk//${GNOME_RUNTIME_VERSION}"
+      # flatpak-builder's `--ccache` (passed by packaging/linux/build.sh)
+      # honours the host CCACHE_DIR env var when it's an absolute path
+      # (see builder_context_init_ccache in flatpak-builder/src/builder-context.c).
+      # The top-level env block sets CCACHE_DIR to ${workspace}/.ccache,
+      # so flatpak-builder writes its ccache state to the same shared
+      # path the other jobs use.
+      - name: Restore flatpak-builder ccache
+        if: github.event_name != 'workflow_call'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-flatpak-${{ matrix.arch }}-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**', 'packaging/linux/flatpak/**.yml.in') }}
+          restore-keys: ${{ runner.os }}-flatpak-${{ matrix.arch }}-ccache-
+      # flatpak-builder compiles inside the build sandbox, which CCACHE_MAXSIZE
+      # does not reach, so ccache applied its own 5 GB default and the x86_64
+      # entry had grown to 4.4 GB of the repository's 10 GB budget -- evicting
+      # the caches every other job depends on. max_size in the cache's own
+      # config travels with it and is read wherever ccache runs. One build
+      # writes ~350 MB, so 1 GB keeps the current generation and two behind it.
+      - name: Cap the flatpak-builder ccache
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          echo "max_size = 1.0G" > "$CCACHE_DIR/ccache.conf"
       - name: Build Flatpak
         run: packaging/linux/build.sh flatpak
+      - name: Save flatpak-builder ccache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-flatpak-${{ matrix.arch }}-ccache-${{ github.run_id }}
       - uses: actions/upload-artifact@v7
         with:
           name: flatpak-${{ matrix.arch }}
-          path: dist/aMule-*-${{ matrix.arch }}.flatpak
+          path: dist/aMule-*-Linux-*.flatpak
           if-no-files-found: error
+
+  flatpak-smoke:
+    needs: flatpak
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+       (github.event_name == 'workflow_dispatch' && inputs.flatpak_smoke &&
+        (inputs.only == '' || contains(inputs.only, 'flatpak')))) &&
+      (needs.flatpak.result == 'success' ||
+       (needs.flatpak.result == 'skipped' && inputs.flatpak_smoke_run_id != ''))
+    uses: ./.github/workflows/flatpak-smoke.yml
+    with:
+      build_run_id: ${{ inputs.flatpak_smoke_run_id || format('{0}', github.run_id) }}
+    permissions:
+      contents: read
+      actions: read
 
   # ------------------------------------------------------------------
   # macOS — native arm64 + x86_64 builds, then lipo-merge to Universal2
@@ -162,8 +321,13 @@ jobs:
             archcmd: 'arch -x86_64'
             brew_prefix: /usr/local
     runs-on: macos-15
+    env:
+      # What the .app build needs from Homebrew. On x86_64 the keg cache is
+      # limited to these and their dependency closure.
+      # freetype, jpeg-turbo and libpng are for the libgd built below.
+      BREW_DEPS: cmake wxwidgets cryptopp libupnp freetype jpeg-turbo libpng gettext boost dylibbundler libmaxminddb
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Bootstrap x86_64 Homebrew (Rosetta)
@@ -172,20 +336,277 @@ jobs:
           # Apple Silicon runners ship Rosetta preinstalled. Install
           # x86_64 Homebrew at /usr/local so we can fetch x86_64 bottles
           # for our deps. The native /opt/homebrew install is left alone.
-          arch -x86_64 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          #
+          # Pinned rather than HEAD: as of 2026-09-11 install.sh aborts
+          # with "Homebrew on macOS is only supported on Apple Silicon
+          # processors!" before it creates the prefix, so HEAD cannot
+          # bootstrap this leg at all. df3c2556 is the last commit that
+          # still installs to /usr/local. A pinned ref also removes a
+          # fetch-HEAD-and-pipe-to-bash hazard.
+          REF=df3c2556141c012eaba0453ede7a1bd4f05b824c
+          arch -x86_64 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/$REF/install.sh)"
+      - name: Update Homebrew
+        run: ${{ matrix.archcmd }} ${{ matrix.brew_prefix }}/bin/brew update
+      # Homebrew is retiring Intel macOS, and a formula loses its Intel
+      # bottle the moment it is next revised, publishing arm64_* macOS
+      # tags only (plus x86_64_linux, a Linuxbrew ELF build unusable on
+      # a Mac). `brew install` then builds that formula from source, which
+      # costs upwards of an hour across the set, so the source-built kegs
+      # are cached and only a version bump pays for one again.
+      #
+      # What goes in the cache is not a hand-kept list: Homebrew records in
+      # each keg's install receipt whether it was poured or compiled, and
+      # packaging/macos/source-kegs.py reads that back. A formula that loses
+      # its bottle is compiled once and cached from then on, and one that
+      # leaves the dependency closure of BREW_DEPS is no longer archived.
+      #
+      # Pouring the last published Intel bottle by hand looks tempting
+      # and does not work: bottles carry @@HOMEBREW_PREFIX@@ in every
+      # install name, and Homebrew rewrites that during its own pour
+      # with a Mach-O edit plus a re-sign. An untarred bottle is broken,
+      # silently, until something tries to link against it.
+      #
+      # What is cached is one archive, at a path that never changes.
+      # actions/cache versions an entry by the hash of its `path` input,
+      # and a version mismatch is not something `restore-keys` can fall
+      # back through, so a path list that changed with the set of kegs
+      # would orphan every saved entry.
+      - name: Restore x86_64 source-built kegs
+        id: kegcache
+        if: matrix.arch == 'x86_64' && github.event_name != 'workflow_call'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/intel-kegs.tar
+          # Keyed by run like ccache, so the newest set is always what restores
+          # and retention prunes the rest. Which kegs are stale is not the key's
+          # job: the install step upgrades only what is outdated. A cut-off
+          # install saves under -kegtar-partial-; the prefix matches both, and
+          # restore takes whichever was saved last.
+          key: ${{ runner.os }}-macos-intel-kegtar-${{ github.run_id }}
+          restore-keys: ${{ runner.os }}-macos-intel-kegtar-
+      - name: Unpack restored kegs
+        if: matrix.arch == 'x86_64' && steps.kegcache.outputs.cache-matched-key != ''
+        run: tar -C / -xpf ~/intel-kegs.tar
       - name: Install Homebrew deps
+        id: brewdeps
+        # Stop a from-source Intel build before the 6 h job limit, which ends the job
+        # with no step after it: the two steps below then save what it compiled, as
+        # they do for a cancelled run, and the next run carries on from there.
+        timeout-minutes: 330
         run: |
           BREW=${{ matrix.brew_prefix }}/bin/brew
-          ${{ matrix.archcmd }} $BREW update
-          ${{ matrix.archcmd }} $BREW install --quiet \
-              cmake wxwidgets cryptopp libupnp gd gettext boost dylibbundler libmaxminddb
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+              kegs() {
+                  ${{ matrix.archcmd }} $BREW info --json=v2 --installed |
+                      python3 packaging/macos/source-kegs.py "$@"
+              }
+              # Several of these build against a Homebrew python, whose bin names
+              # (python3, pip3, idle3) are already symlinks to the python.org
+              # framework in /usr/local/bin. Its link step fails, and brew carries
+              # that into the exit status of the whole install even though every
+              # keg built -- which under bash -e ends the step. Only x86_64
+              # collides: arm64 brew lives in /opt/homebrew.
+              #
+              # Before any install, and resolved from the dependency graph rather
+              # than pinned, so a python bump does not quietly bring this back. The
+              # install may fail on the very conflict being settled, so the link is
+              # what is checked.
+              for p in $(${{ matrix.archcmd }} $BREW deps --union --include-build $BREW_DEPS | grep '^python@' || true); do
+                  ${{ matrix.archcmd }} $BREW install "$p" || true
+                  ${{ matrix.archcmd }} $BREW link --overwrite "$p"
+              done
+              # A restored keg has no /usr/local/{lib,include} symlinks and no
+              # alias opt links -- only the Cellar and opt paths are cached --
+              # so relink or dependents will not find the headers. openssl@3 is
+              # found through its opt path, which is cached.
+              relink() {
+                  for f in $(kegs linkable); do
+                      [ "$f" = "openssl@3" ] && continue
+                      ${{ matrix.archcmd }} $BREW link --overwrite "$f"
+                  done
+              }
+              # Before the install as well: configure reaches pkgconf through the
+              # shim's opt/pkg-config -- an alias link only `brew link` restores.
+              relink
+              # Restored kegs a version bump has left behind. Upgrading them here
+              # is what keeps the cache current; the install below would only
+              # touch those a newly installed formula depends on.
+              BUILT=$(kegs built)
+              OUTDATED=$( [ -z "$BUILT" ] || ${{ matrix.archcmd }} $BREW outdated --formula --quiet $BUILT || true)
+              if [ -n "$OUTDATED" ]; then
+                  echo "Outdated restored kegs: $OUTDATED"
+                  ${{ matrix.archcmd }} $BREW upgrade $OUTDATED
+              fi
+          fi
+          # NOT --quiet: when the next formula loses its Intel bottle,
+          # the reason has to be in the log.
+          ${{ matrix.archcmd }} $BREW install $BREW_DEPS
+          # A restored x86_64 keg can link a bottled formula that the cache does
+          # not carry (libtiff links zstd); install it unless something else
+          # pulled it in.
+          ${{ matrix.archcmd }} $BREW install $(${{ matrix.archcmd }} $BREW deps --union $BREW_DEPS)
+          # Native on both legs: ccache 4.14.1 has no Intel bottle and builds with gcc, which has
+          # none either. It only launches the compiler, so an arm64 ccache serves the x86_64 build.
+          /opt/homebrew/bin/brew install ccache
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+              relink
+              # An upgrade leaves the old version beside the new one in Cellar;
+              # drop it so the saved cache does not grow with every bump.
+              ${{ matrix.archcmd }} $BREW cleanup $(kegs built)
+          fi
           # Prepend the matrix-selected brew prefix to PATH so every
           # `brew --prefix` / `cmake` / `pkg-config` invocation in the
           # build script resolves against the right install. gettext
           # is keg-only on macOS; add msgfmt to PATH for the NLS probe.
           echo "${{ matrix.brew_prefix }}/bin" >> "$GITHUB_PATH"
           echo "${{ matrix.brew_prefix }}/opt/gettext/bin" >> "$GITHUB_PATH"
+
+      # Not gated on master like the save below: a pull request run has to fail
+      # here if this breaks, rather than on the merge that has no cache left.
+      - name: Pack x86_64 source-built kegs
+        id: kegpack
+        if: >-
+          always() && matrix.arch == 'x86_64' &&
+          contains(fromJSON('["success", "failure", "cancelled"]'), steps.brewdeps.outcome)
+        run: |
+          BREW="${{ matrix.archcmd }} ${{ matrix.brew_prefix }}/bin/brew"
+          # The formula a timeout cut off can leave a keg with no install receipt.
+          # Drop it: cached, it would come back as a broken keg brew counts as done.
+          shopt -s nullglob
+          for keg in "${{ matrix.brew_prefix }}"/Cellar/*/*/; do
+              if [ ! -f "${keg}INSTALL_RECEIPT.json" ]; then
+                  echo "Dropping incomplete keg ${keg}"
+                  rm -rf "$keg"
+              fi
+          done
+          # Only what the build still needs, so a formula that left the graph ages out.
+          CLOSURE="$BREW_DEPS $($BREW deps --union --include-build $BREW_DEPS)"
+          $BREW info --json=v2 --installed > "$RUNNER_TEMP/installed.json"
+          python3 packaging/macos/source-kegs.py paths "${{ matrix.brew_prefix }}" $CLOSURE \
+              < "$RUNNER_TEMP/installed.json" | sed 's|^/||' > "$RUNNER_TEMP/kegpaths"
+          echo "Built from source: $(python3 packaging/macos/source-kegs.py built < "$RUNNER_TEMP/installed.json")"
+          # An opt link Homebrew did not create for an alias is simply absent,
+          # and tar fails on a name it cannot find.
+          : > "$RUNNER_TEMP/kegtar.list"
+          while IFS= read -r p; do
+              if [ -e "/$p" ] || [ -L "/$p" ]; then
+                  printf '%s\n' "$p" >> "$RUNNER_TEMP/kegtar.list"
+              fi
+          done < "$RUNNER_TEMP/kegpaths"
+          echo "Caching: $(grep -c '/Cellar/' "$RUNNER_TEMP/kegtar.list") kegs"
+          tar -C / -cf ~/intel-kegs.tar -T "$RUNNER_TEMP/kegtar.list"
+      - name: Save x86_64 source-built kegs
+        # Master only, as for ccache: retention compares keys across branches,
+        # and a branch-scoped entry that ranked newest would cost master its own.
+        if: >-
+          always() && steps.kegpack.outcome == 'success' && steps.brewdeps.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ~/intel-kegs.tar
+          key: ${{ runner.os }}-macos-intel-kegtar-${{ github.run_id }}
+      # Partial sets go to their own family, so a complete set never defers to a
+      # newer partial one in cache-save-newest's newest-run check, and retention
+      # keeps one of each. Once a complete set exists, the partial ones are dead
+      # weight in a store that sits near its 10 GB limit.
+      - name: Drop partial x86_64 kegs
+        if: >-
+          always() && steps.kegpack.outcome == 'success' && steps.brewdeps.outcome == 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ runner.os }}-macos-intel-kegtar-
+        run: |
+          entries=$(gh api -X GET --paginate "repos/${{ github.repository }}/actions/caches" \
+                        -f per_page=100 -f ref="${{ github.ref }}" -f key="$PREFIX" \
+                        --jq '.actions_caches[] | "\(.id) \(.key)"')
+          if ! grep -qE " ${PREFIX}[0-9]+$" <<<"$entries"; then
+              echo "No complete set is listed yet; keeping the partial ones"
+              exit 0
+          fi
+          grep -F " ${PREFIX}partial-" <<<"$entries" | while read -r id key; do
+              gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" >/dev/null \
+                  && echo "deleted $key"
+          done || true
+      # A cut-off install saves its partial set only if no run has saved a set
+      # since this one restored: that set holds at least as much, and a newer
+      # partial one must not take its place.
+      - name: Check for a newer x86_64 keg set
+        id: kegnewer
+        if: >-
+          always() && steps.kegpack.outcome == 'success' && steps.brewdeps.outcome != 'success' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ runner.os }}-macos-intel-kegtar-
+          RESTORED: ${{ steps.kegcache.outputs.cache-matched-key }}
+        run: |
+          # A listing failure must not cost the save, as in cache-save-newest.
+          sets=$(gh api -X GET --paginate "repos/${{ github.repository }}/actions/caches" \
+                     -f per_page=100 -f ref="${{ github.ref }}" -f key="$PREFIX" \
+                     --jq '.actions_caches[] | "\(.created_at) \(.key)"') || sets=""
+          # Newer than what this run restored, or than the run itself when it
+          # restored nothing or the entry has since been evicted.
+          since=$(awk -v k="$RESTORED" '$2 == k { print $1 }' <<<"$sets")
+          if [ -z "$since" ]; then
+              since=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+                          --jq .run_started_at) || since=""
+          fi
+          newer=$(awk -v s="$since" -v k="$RESTORED" '$2 != k && $1 > s' <<<"$sets" | grep -c . || true)
+          if [ "$newer" -gt 0 ]; then
+              echo "A set was saved after ${RESTORED:-nothing} was restored; not saving this partial one"
+              echo "save=false" >> "$GITHUB_OUTPUT"
+          else
+              echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save partial x86_64 kegs
+        if: always() && steps.kegnewer.outputs.save == 'true'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ~/intel-kegs.tar
+          key: ${{ runner.os }}-macos-intel-kegtar-partial-${{ github.run_id }}
+      - name: Restore ccache
+        if: github.event_name != 'workflow_call'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-macos-${{ matrix.arch }}-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+          restore-keys: ${{ runner.os }}-macos-${{ matrix.arch }}-ccache-
+      - name: Zero ccache stats
+        if: github.event_name != 'workflow_call'
+        run: ccache --zero-stats
+      # Homebrew's gd links libavif, which bundled aom, dav1d and libvmaf that
+      # nothing in aMule uses. Only cas links libgd, and it needs PNG, JPEG and
+      # FreeType. build.sh finds this one through LIBGD_PREFIX.
+      - name: Build libgd from source
+        run: |
+          set -euo pipefail
+          . packaging/linux/versions.env
+          . packaging/macos/versions.env
+          SRC="$RUNNER_TEMP/libgd-src"
+          PREFIX="$RUNNER_TEMP/libgd"
+          curl -fsSL -o "$RUNNER_TEMP/libgd.tar.xz" "$LIBGD_TARBALL_URL"
+          echo "$LIBGD_SHA256  $RUNNER_TEMP/libgd.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$SRC"
+          tar -xf "$RUNNER_TEMP/libgd.tar.xz" -C "$SRC" --strip-components=1
+          # An absolute install name, so dylibbundler can follow it from cas.
+          ${{ matrix.archcmd }} cmake -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_PNG=ON -DENABLE_JPEG=ON -DENABLE_FREETYPE=ON \
+            -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET" \
+            -DCMAKE_PREFIX_PATH=${{ matrix.brew_prefix }} \
+            -DCMAKE_MACOSX_RPATH=OFF -DCMAKE_INSTALL_NAME_DIR="$PREFIX/lib" \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
+          ${{ matrix.archcmd }} cmake --build "$SRC/build" -j"$(sysctl -n hw.ncpu)"
+          ${{ matrix.archcmd }} cmake --install "$SRC/build"
+          mkdir -p "$PREFIX/share/licenses/libgd"
+          cp "$SRC/COPYING" "$PREFIX/share/licenses/libgd/"
+          echo "LIBGD_PREFIX=$PREFIX" >> "$GITHUB_ENV"
       - name: Build native-arch .app
+        # dylibbundler asks on stdin for a library it cannot find and loops on
+        # an empty answer, so a missing dylib would otherwise hold the runner.
+        timeout-minutes: 60
         env:
           MACOS_ARCHITECTURES: ${{ matrix.arch }}
         run: ${{ matrix.archcmd }} packaging/macos/build.sh
@@ -213,6 +634,15 @@ jobs:
           # BUILD_REMOTEGUI didn't actually produce a bundle.
           [ -d "${MNT}/aMuleGUI.app" ] || { echo "aMuleGUI.app missing from per-arch dmg" >&2; exit 1; }
           hdiutil detach "${MNT}"
+      - name: Save ccache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-macos-${{ matrix.arch }}-ccache-${{ github.run_id }}
+      - name: ccache stats
+        if: always() && github.event_name != 'workflow_call'
+        run: ccache --show-stats
       - uses: actions/upload-artifact@v7
         with:
           # Upload the produced .app tree (not the .dmg) so the merge
@@ -242,7 +672,13 @@ jobs:
       contains(inputs.only, 'macos')
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          # Need tags so `git describe --tags` in the .dmg name resolves
+          # to the release tag (aMule-3.0.1-macOS-universal2.dmg). Without
+          # this the checkout is shallow with no tags and describe falls
+          # back to --always (the short SHA), producing a SHA-named dmg.
+          fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
           name: macos-app-arm64
@@ -306,8 +742,7 @@ jobs:
           cp -R aMule.app    "${STAGE}/"
           cp -R aMuleGUI.app "${STAGE}/"
           ln -s /Applications "${STAGE}/Applications"
-          hdiutil create -volname "aMule ${VERSION}" \
-              -srcfolder "${STAGE}" -ov -format UDZO \
+          packaging/macos/create-dmg.sh "aMule ${VERSION}" "${STAGE}" \
               "dist/aMule-${VERSION}-macOS-universal2.dmg"
       - uses: actions/upload-artifact@v7
         with:
@@ -316,7 +751,13 @@ jobs:
           if-no-files-found: error
 
   # ------------------------------------------------------------------
-  # Windows — portable .zip for x64 (MINGW64) and ARM64 (CLANGARM64).
+  # Windows — portable .zip for x64 (CLANG64) and ARM64 (CLANGARM64).
+  #
+  # Both arches are clang + UCRT so there is one Windows toolchain to reason
+  # about, and a Windows-specific bug reproduces the same on either. x64 moved
+  # off MINGW64 because wxWidgets 3.3 is not packaged for that environment --
+  # MSYS2 ships it only for clang-x86_64, clang-aarch64 and ucrt-x86_64 -- and
+  # 3.3 is what makes the app follow the system light/dark appearance.
   # ------------------------------------------------------------------
   windows-zip:
     name: Windows portable .zip (${{ matrix.arch }})
@@ -329,9 +770,9 @@ jobs:
       matrix:
         include:
           - arch: x64
-            msystem: MINGW64
+            msystem: CLANG64
             runs-on: windows-2025
-            pkg_prefix: mingw-w64-x86_64
+            pkg_prefix: mingw-w64-clang-x86_64
           - arch: arm64
             msystem: CLANGARM64
             runs-on: windows-11-arm
@@ -341,7 +782,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Set up MSYS2
@@ -349,22 +790,58 @@ jobs:
         with:
           msystem: ${{ matrix.msystem }}
           update: true
-          install: >-
+          # The action's package cache saves on every event, with no way to limit
+          # it to master, and spares only the 10-20 s the ~400 MB download takes.
+          cache: false
+      - name: Install release dependencies
+        id: windows-deps
+        env:
+          packages: |
             ${{ matrix.pkg_prefix }}-boost
+            ${{ matrix.pkg_prefix }}-ccache
             ${{ matrix.pkg_prefix }}-cmake
             ${{ matrix.pkg_prefix }}-crypto++
+            ${{ matrix.pkg_prefix }}-freetype
             ${{ matrix.pkg_prefix }}-gettext
-            ${{ matrix.pkg_prefix }}-libgd
+            ${{ matrix.pkg_prefix }}-libjpeg-turbo
             ${{ matrix.pkg_prefix }}-libmaxminddb
+            ${{ matrix.pkg_prefix }}-libpng
             ${{ matrix.pkg_prefix }}-make
+            ${{ matrix.pkg_prefix }}-ninja
             ${{ matrix.pkg_prefix }}-pkgconf
-            ${{ matrix.pkg_prefix }}-pupnp
             ${{ matrix.pkg_prefix }}-readline
             ${{ matrix.pkg_prefix }}-toolchain
-            ${{ matrix.pkg_prefix }}-wxwidgets3.2-msw
+            ${{ matrix.pkg_prefix }}-wxwidgets3.3-msw
             ${{ matrix.pkg_prefix }}-zlib
             git
             zip
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(printf '%s' "$packages")
+          # Mirrors can rate-limit this large transaction. Keep downloaded
+          # packages and retry after a delay instead of aborting on HTTP 429.
+          for attempt in 1 2 3; do
+            if pacman --noconfirm -S --needed --overwrite '*' "${packages[@]}"; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              echo '::error::MSYS2 dependency installation failed after 3 attempts.'
+              exit 1
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::MSYS2 dependency installation failed; retrying in ${delay}s."
+            sleep "$delay"
+          done
+      - name: Restore ccache
+        if: github.event_name != 'workflow_call'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-windows-${{ matrix.arch }}-ccache-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+          restore-keys: ${{ runner.os }}-windows-${{ matrix.arch }}-ccache-
+      - name: Zero ccache stats
+        if: github.event_name != 'workflow_call'
+        run: ccache --zero-stats
       - name: Configure git safe.directory for MSYS2 git
         # MSYS2 git (now installed above) uses a global config separate
         # from the Windows git at C:\Program Files\Git\bin\git.exe that
@@ -376,6 +853,44 @@ jobs:
         # aMule-snapshot-Windows-*.zip instead of
         # aMule-<tag>-Windows-*.zip.
         run: git config --global --add safe.directory '*'
+      # MSYS2 only packages pupnp 1.14.x; build the pinned 22.x from source so
+      # the Windows portable gets the UPnP fixes released in 22.0.4 (issue
+      # #242). Installed into $MINGW_PREFIX so find_package(UPNP CONFIG) picks
+      # it up and build.sh's dependency bundling ships the 22.x DLL.
+      - name: Build libupnp (pupnp) from source
+        run: |
+          set -euo pipefail
+          . packaging/linux/versions.env
+          curl -L -o /tmp/libupnp.tar.gz "$LIBUPNP_TARBALL_URL"
+          echo "$LIBUPNP_SHA256  /tmp/libupnp.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/libupnp
+          tar -xf /tmp/libupnp.tar.gz -C /tmp/libupnp --strip-components=1
+          cmake -S /tmp/libupnp -B /tmp/libupnp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DUPNP_BUILD_SHARED=ON -DUPNP_BUILD_STATIC=OFF \
+            -DUPNP_BUILD_SAMPLES=OFF -DUPNP_BUILD_TESTS=OFF -Dreuseaddr=ON -Dipv6=ON \
+            -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX"
+          cmake --build /tmp/libupnp/build
+          cmake --install /tmp/libupnp/build
+          # No package owns it, so packaging/windows/build.sh takes its
+          # license from here.
+          install -Dm644 /tmp/libupnp/COPYING "$MINGW_PREFIX/share/licenses/libupnp/COPYING"
+      # MSYS2's libgd is built with HEIF and AVIF support, which bundled
+      # x264, x265, AV1 and other codec DLLs that nothing in aMule uses. Only
+      # cas links libgd, and it needs PNG, JPEG and FreeType.
+      - name: Build libgd from source
+        run: |
+          set -euo pipefail
+          . packaging/linux/versions.env
+          curl -L -o /tmp/libgd.tar.xz "$LIBGD_TARBALL_URL"
+          echo "$LIBGD_SHA256  /tmp/libgd.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/libgd
+          tar -xf /tmp/libgd.tar.xz -C /tmp/libgd --strip-components=1
+          cmake -S /tmp/libgd -B /tmp/libgd/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_PNG=ON -DENABLE_JPEG=ON -DENABLE_FREETYPE=ON \
+            -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX"
+          cmake --build /tmp/libgd/build
+          cmake --install /tmp/libgd/build
+          install -Dm644 /tmp/libgd/COPYING "$MINGW_PREFIX/share/licenses/libgd/COPYING"
       - name: Build portable .zip
         env:
           WINDOWS_MSYSTEM: ${{ matrix.msystem }}
@@ -397,8 +912,149 @@ jobs:
           # Pattern accepts the dev placeholder ("aMuleD GIT ...") and
           # any tagged-release banner ("aMuleD 3.0.0 ...", etc.).
           grep -q '^aMuleD ' /tmp/version.txt
+      - name: Save ccache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: ./.github/actions/cache-save-newest
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-windows-${{ matrix.arch }}-ccache-${{ github.run_id }}
+      - name: ccache stats
+        if: always() && github.event_name != 'workflow_call' && steps.windows-deps.outcome == 'success'
+        run: ccache --show-stats
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.arch }}
           path: dist/aMule-*-Windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # Windows — NSIS installer .exe for x64 and ARM64.
+  #
+  # msystem here is only the shell the job runs in: the step installs bare
+  # git/unzip/python and wraps an already-built payload, so it needs no
+  # compiler and does not have to match the environment windows-zip built in.
+  # Consumes the portable tree built by windows-zip rather than building
+  # it a second time. Coupling is correct here: with no payload there's
+  # nothing to wrap, so a windows-zip failure should skip the installer.
+  # ------------------------------------------------------------------
+  windows-installer:
+    name: Windows installer .exe (${{ matrix.arch }})
+    needs: windows-zip
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.only == '' ||
+      contains(inputs.only, 'windows')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msystem: MINGW64
+            runs-on: windows-2025
+          - arch: arm64
+            msystem: CLANGARM64
+            runs-on: windows-11-arm
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Set up MSYS2
+        # Bare bash + git + unzip is all we need — the payload is
+        # already-built, so no compiler / wxwidgets / cmake required.
+        # `python` is for packaging/windows/build.sh installer's
+        # po-to-nsh bridge (generates the per-language LangString
+        # block from po/<lang>.po before makensis runs).
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: git unzip python
+          # The action's package cache saves on every event, with no way to limit
+          # it to master, and these packages are only ~50 MB.
+          cache: false
+      - name: Install NSIS
+        # NSIS isn't packaged for every MSYS2 environment (e.g. no
+        # clangarm64 build), so install the Windows-native NSIS via
+        # Chocolatey if it isn't already preinstalled on the runner.
+        # The NSIS toolchain itself runs fine under x64 emulation on
+        # Windows-on-ARM — it's a build tool, not a runtime payload.
+        # build.sh installer auto-discovers makensis at the standard
+        # install dir, so no $GITHUB_PATH plumbing is needed.
+        shell: pwsh
+        run: |
+          # choco exits 0 when the community feed is unreachable ("Unable to
+          # find package 'nsis'" after a 504), so the missing tool only
+          # surfaces two steps later as "makensis not on PATH". Verify what
+          # actually landed, at the paths build.sh searches, and retry the
+          # outage rather than trusting the exit code.
+          $nsis = @(
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+          )
+          foreach ($attempt in 1..3) {
+            if ($nsis | Where-Object { Test-Path $_ }) { break }
+            if ($attempt -gt 1) {
+              Write-Host "NSIS still missing, retrying in 20s (attempt $attempt/3)"
+              Start-Sleep -Seconds 20
+            }
+            choco install -y --no-progress nsis
+          }
+          $found = $nsis | Where-Object { Test-Path $_ }
+          if (-not $found) {
+            throw "NSIS install reported success but makensis.exe is at neither $($nsis -join ' nor ')"
+          }
+          Write-Host "makensis: $($found[0])"
+      - name: Configure git safe.directory for MSYS2 git
+        run: git config --global --add safe.directory '*'
+      - name: Download portable .zip from windows-zip job
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/
+      - name: Unzip portable tree
+        # The .zip root is amule-portable-<arch>/, which is exactly
+        # where build.sh installer expects to find PORTABLE_DIR.
+        run: |
+          cd "${GITHUB_WORKSPACE}"
+          unzip -q "dist/aMule-"*"-Windows-${{ matrix.arch }}.zip"
+          test -x "amule-portable-${{ matrix.arch }}/bin/amule.exe"
+      - name: Build installer .exe
+        env:
+          WINDOWS_MSYSTEM: ${{ matrix.msystem }}
+        run: packaging/windows/build.sh installer
+      - name: Smoke-test installer (silent install + uninstall)
+        shell: cmd
+        run: |
+          for %%F in (dist\aMule-*-Windows-Setup-${{ matrix.arch }}.exe) do set INSTALLER=%%F
+          echo Installer: %INSTALLER%
+          rem /S = silent, /D=<path> = install dir (NSIS quirk: must be
+          rem the LAST argument and unquoted, even with spaces).
+          "%INSTALLER%" /S /D=C:\amule-installtest
+          if not exist "C:\amule-installtest\bin\amule.exe" (
+            echo amule.exe missing after silent install
+            exit /b 1
+          )
+          if not exist "C:\amule-installtest\Uninstall.exe" (
+            echo Uninstall.exe missing after silent install
+            exit /b 1
+          )
+          rem _? keeps the uninstaller from spawning a copy of itself
+          rem in %TEMP% and returning before the work is done.
+          "C:\amule-installtest\Uninstall.exe" /S _?=C:\amule-installtest
+          rem The uninstaller cannot delete itself while running; clean
+          rem the leftover stub here so the dir-gone assertion is meaningful.
+          if exist "C:\amule-installtest\Uninstall.exe" del "C:\amule-installtest\Uninstall.exe"
+          rmdir C:\amule-installtest 2>nul
+          if exist "C:\amule-installtest\bin" (
+            echo Uninstaller left files behind
+            exit /b 1
+          )
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer-${{ matrix.arch }}
+          path: dist/aMule-*-Windows-Setup-${{ matrix.arch }}.exe
           if-no-files-found: error

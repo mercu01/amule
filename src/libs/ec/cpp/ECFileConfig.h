@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -22,78 +22,88 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-#ifndef	ECFILECONFIG_H
-#define	ECFILECONFIG_H
+#ifndef ECFILECONFIG_H
+#define ECFILECONFIG_H
 
 #include <wx/fileconf.h>
 #include <wx/filename.h>
 #include <wx/utils.h>
 
-#include "MD4Hash.h"		// Needed for CMD4Hash
-#include "OtherFunctions.h"	// Needed for GetConfigDir()
-
+#include "MD4Hash.h"        // Needed for CMD4Hash
+#include "OtherFunctions.h" // Needed for GetConfigDir()
 
 /**
- * Prepends ConfigDir to filename, if it has no PathSeparator chars in it
+ * Expands a leading home-directory shorthand, or prepends the configuration directory to bare names.
+ * Callers that already selected a directory can supply it to preserve their portable-file probe.
  */
-inline wxString FinalizeFilename(const wxString filename)
+inline wxString FinalizeFilename(const wxString filename, const wxString &configDir = wxEmptyString)
 {
-	if (wxStrchr(filename, wxFileName::GetPathSeparator()) == NULL) {
-		return GetConfigDir(filename) + filename;
-	}
-	if ((filename.GetChar(0) == '~') && (filename.GetChar(1) == wxFileName::GetPathSeparator())) {
+	if (filename.length() >= 2 && filename.GetChar(0) == '~' &&
+		wxFileName::IsPathSeparator(filename.GetChar(1))) {
 		return wxGetHomeDir() + filename.Mid(1);
+	}
+	// A Windows drive is one ASCII letter. Other colons can belong to a bare NTFS stream name.
+#ifdef __WINDOWS__
+	if (filename.length() >= 2 && filename.GetChar(1) == ':' &&
+		((filename.GetChar(0) >= 'A' && filename.GetChar(0) <= 'Z') ||
+			(filename.GetChar(0) >= 'a' && filename.GetChar(0) <= 'z'))) {
+		return filename;
+	}
+#endif
+	if (filename.find_first_of(wxFileName::GetPathSeparators()) == wxString::npos) {
+		return (configDir.IsEmpty() ? GetConfigDir(filename) : configDir) + filename;
 	}
 	return filename;
 }
 
-
 /**
- * Extension to wxFileConfig for reading/writing CMD4Hash values.
- *
- * This class converts between the text and binary representation of an MD4 hash,
- * and also maps empty strings to the empty hash and vica versa.
+ * Extension to wxFileConfig for reading and writing CMD4Hash values. Converts between the text and
+ * binary representation of an MD4 hash, and maps the empty string to the empty hash and back.
  */
-class CECFileConfig : public wxFileConfig {
-	public:
+class CECFileConfig : public wxFileConfig
+{
+public:
+	CECFileConfig(const wxString &localFilename = "")
+	: wxFileConfig("",
+		  "",
+		  FinalizeFilename(localFilename),
+		  "",
+		  wxCONFIG_USE_LOCAL_FILE | wxCONFIG_USE_RELATIVE_PATH)
+	{
+		// The file holds EC password hashes, and the stored hash is what authenticates.
+		SetUmask(0077);
+	}
 
-		CECFileConfig(const wxString& localFilename = "")
-			: wxFileConfig("", "", FinalizeFilename(localFilename),
-				"", wxCONFIG_USE_LOCAL_FILE | wxCONFIG_USE_RELATIVE_PATH)
-			{}
-
-		/**
-		 * Reads a hash from the config file
-		 *
-		 * @param key	the key to be read
-		 * @param hash	the CMD4Hash object to write the hash to
-		 *
-		 * @return true on success, false otherwise.
-		 */
-		bool	ReadHash(const wxString& key, CMD4Hash *hash)
-		{
-			wxString sHash;
-			bool retval = wxFileConfig::Read(key, &sHash, "");
-			if (sHash.IsEmpty()) {
-				hash->Clear();
-			} else {
-				hash->Decode(sHash);
-			}
-			return retval;
+	/**
+	 * Reads a hash from the config file.
+	 *
+	 * @param key      the key to be read
+	 * @param hash     the CMD4Hash object to write the hash to
+	 * @return true on success, false otherwise.
+	 */
+	bool ReadHash(const wxString &key, CMD4Hash *hash)
+	{
+		wxString sHash;
+		bool retval = wxFileConfig::Read(key, &sHash, "");
+		if (sHash.IsEmpty()) {
+			hash->Clear();
+		} else {
+			hash->Decode(sHash);
 		}
+		return retval;
+	}
 
-		/**
-		 * Writes a CMD4Hash object to the config file
-		 *
-		 * @param key	the key to write to
-		 * @param hash	the hash to be written
-		 *
-		 * @return true on success, false otherwise.
-		 */
-		bool	WriteHash(const wxString& key, const CMD4Hash& hash)
-		{
-			return wxFileConfig::Write(key, hash.IsEmpty() ? wxString("") : hash.Encode());
-		}
+	/**
+	 * Writes a CMD4Hash object to the config file.
+	 *
+	 * @param key      the key to write to
+	 * @param hash     the hash to be written
+	 * @return true on success, false otherwise.
+	 */
+	bool WriteHash(const wxString &key, const CMD4Hash &hash)
+	{
+		return wxFileConfig::Write(key, hash.IsEmpty() ? wxString("") : hash.Encode());
+	}
 };
 
 #endif /* ECFILECONFIG_H */

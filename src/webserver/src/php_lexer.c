@@ -1,3 +1,4 @@
+// clang-format off
 #line 2 "php_lexer.c"
 
 #line 4 "php_lexer.c"
@@ -682,7 +683,7 @@ char *phptext;
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2005-2011 Froenchenko Leonid ( lfroen@gmail.com / http://www.amule.org )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -1418,7 +1419,17 @@ case 71:
 YY_RULE_SETUP
 #line 212 "php_lexer.l"
 {
-        strcpy(phplval.str_val, phptext);
+        /* {IDENT} is unbounded ([a-zA-Z_][a-zA-Z0-9_]*); flex grows phptext
+         * to hold the full match.  phplval.str_val is a fixed 256-byte field
+         * in YYSTYPE, so a >=256-char identifier in any processed .php template
+         * would walk strcpy off the end of the semantic-value object (#887).
+         * Cap the copy at sizeof(str_val)-1 and NUL-terminate explicitly. */
+        size_t n = (size_t)phpleng;
+        if (n >= sizeof(phplval.str_val)) {
+            n = sizeof(phplval.str_val) - 1;
+        }
+        memcpy(phplval.str_val, phptext, n);
+        phplval.str_val[n] = '\0';
         return IDENT;
 	}
 	YY_BREAK

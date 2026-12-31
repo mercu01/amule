@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,27 +26,37 @@
 #ifndef DATAFILEVERSION_H
 #define DATAFILEVERSION_H
 
-enum PreferencesDatFileVersions {
-	PREFFILE_VERSION		= 0x14 //<<-- last change: reduced .dat, by using .ini
+enum PreferencesDatFileVersions
+{
+	PREFFILE_VERSION = 0x14 //<<-- last change: reduced .dat, by using .ini
 };
 
-enum PartMetFileVersions {
-	PARTFILE_VERSION			= 0xe0,
-	PARTFILE_SPLITTEDVERSION	= 0xe1, // For edonkey part files importing.
-	PARTFILE_VERSION_LARGEFILE	= 0xe2
+enum PartMetFileVersions
+{
+	PARTFILE_VERSION = 0xe0,
+	PARTFILE_SPLITTEDVERSION = 0xe1, // For edonkey part files importing.
+	PARTFILE_VERSION_LARGEFILE = 0xe2
 };
 
-enum CreditFileVersions {
-	CREDITFILE_VERSION		= 0x12
+enum CreditFileVersions
+{
+	CREDITFILE_VERSION = 0x12
 };
 
-enum KnownFileListVersions {
-	MET_HEADER					= 0x0E,
-	MET_HEADER_WITH_LARGEFILES	= 0x0F
+enum KnownFileListVersions
+{
+	MET_HEADER = 0x0E,
+	MET_HEADER_WITH_LARGEFILES = 0x0F
 };
 
-enum CanceledFileListVersions {
-	CANCELEDFILE_VERSION	= 0x21
+enum CanceledFileListVersions
+{
+	CANCELEDFILE_VERSION = 0x21
+};
+
+enum StoredSearchesFileVersions
+{
+	STOREDSEARCHES_VERSION = 0x01
 };
 
 #endif // DATAFILEVERSION_H

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Windows portable .zip recipe for aMule.
 #
-# Runs INSIDE MSYS2 on the Windows host (CLANGARM64 or MINGW64 env).
+# Runs INSIDE MSYS2 on the Windows host (CLANGARM64, CLANG64 or MINGW64).
 # Can also be driven remotely over SSH from another machine, e.g.:
 #   ssh <windows-host> 'cd <repo> && packaging/windows/build.sh'
 
@@ -9,12 +9,15 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<EOF
-usage: $0 [build|sign]
+usage: $0 [build|installer|sign]
 
-  build   default action: cmake configure → build → install portable tree →
-          zip into dist/. Idempotent; reuses existing build/ if present.
-  sign    signtool the .exe files inside the produced zip (and re-zip).
-          Skipped automatically if WIN_CERT_* env vars aren't set.
+  build      default action: cmake configure → build → install portable tree →
+             zip into dist/. Idempotent; reuses existing build/ if present.
+  installer  build the NSIS installer .exe on top of an already-staged
+             portable tree (run \`$0\` first). Idempotent.
+  sign       signtool the .exe files inside the produced zip (and the
+             installer .exe if present). Skipped silently when WIN_CERT_*
+             env vars aren't set.
 EOF
     exit 64
 }
@@ -41,6 +44,7 @@ set -a; source "${VERSIONS_ENV}"; set +a
 # across all platforms in dist/.
 case "${WINDOWS_MSYSTEM}" in
     CLANGARM64) ARCH=arm64 ;;
+    CLANG64)    ARCH=x64 ;;
     MINGW64)    ARCH=x64 ;;
     *) echo "fatal: unsupported WINDOWS_MSYSTEM=${WINDOWS_MSYSTEM}" >&2; exit 1 ;;
 esac
@@ -52,6 +56,7 @@ mkdir -p "${DIST_DIR}"
 
 VERSION=$(cd "${REPO_ROOT}" && git describe --tags --always 2>/dev/null || echo "snapshot")
 ZIP_NAME="aMule-${VERSION}-Windows-${ARCH}.zip"
+INSTALLER_NAME="aMule-${VERSION}-Windows-Setup-${ARCH}.exe"
 
 require_tool() {
     command -v "$1" >/dev/null || {
@@ -60,13 +65,72 @@ require_tool() {
     }
 }
 
+# Copy the license files of every bundled DLL's package into licenses/,
+# plus the packages that ship without a DLL of their own: the CA bundle,
+# and libraries that may be linked statically or are header-only.
+collect_licenses() {
+    local dest="${PORTABLE_DIR}/licenses"
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+
+    local pkgs=() dll name pkg
+    for dll in "${PORTABLE_DIR}"/bin/*.dll; do
+        name=$(basename "${dll}")
+        if pkg=$(pacman -Qqo "${MINGW_PREFIX}/bin/${name}" 2>/dev/null); then
+            pkgs+=("${pkg}")
+        else
+            case "${name}" in
+                # Built from source into MINGW_PREFIX by packaging.yml, which
+                # installs their COPYING under share/licenses/<name>.
+                libupnp*.dll|libixml*.dll) pkgs+=(libupnp) ;;
+                libgd.dll) pkgs+=(libgd) ;;
+                *) echo "warning: no package owns ${name}" >&2 ;;
+            esac
+        fi
+    done
+    for pkg in boost crypto++ ca-certificates; do
+        pkgs+=("${MINGW_PACKAGE_PREFIX}-${pkg}")
+    done
+
+    local file short missing=()
+    for pkg in $(printf '%s\n' "${pkgs[@]}" | sort -u); do
+        short=${pkg#"${MINGW_PACKAGE_PREFIX}-"}
+        local files=()
+        if [[ "${pkg}" == libupnp || "${pkg}" == libgd ]]; then
+            files=("${MINGW_PREFIX}/share/licenses/${pkg}"/*)
+        elif pacman -Q "${pkg}" >/dev/null 2>&1; then
+            mapfile -t files < <(pacman -Qql "${pkg}" | grep "/share/licenses/.*[^/]$" || true)
+        fi
+        if [[ ${#files[@]} -eq 0 || ! -e "${files[0]}" ]]; then
+            # Some MSYS2 packages ship no license files, or ship them in a
+            # sibling package; use the copy in packaging/licenses.
+            local fallback="${REPO_ROOT}/packaging/licenses/${short}"
+            [[ "${short}" == wxwidgets* ]] && fallback="${REPO_ROOT}/packaging/licenses/wxwidgets"
+            if [[ -d "${fallback}" ]]; then
+                files=("${fallback}"/*)
+            else
+                missing+=("${short}")
+                continue
+            fi
+        fi
+        mkdir -p "${dest}/${short}"
+        for file in "${files[@]}"; do
+            cp -f "${file}" "${dest}/${short}/"
+        done
+    done
+    echo "==> Collected licenses for $(ls "${dest}" | wc -l) packages"
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "warning: no license files found for: ${missing[*]}" >&2
+    fi
+}
+
 build() {
     require_tool cmake "mingw-w64-${ARCH}-cmake"
     require_tool mingw32-make "mingw-w64-${ARCH}-make"
     require_tool zip   "zip"
 
     # Verify we're in the right MSYS2 env. The MSYSTEM env var should
-    # match versions.env; if a user runs from MINGW64 with versions.env
+    # match versions.env; if a user runs from CLANG64 with versions.env
     # set to CLANGARM64 (or vice versa), the build will silently produce
     # the wrong arch.
     if [[ "${MSYSTEM:-}" != "${WINDOWS_MSYSTEM}" ]]; then
@@ -95,7 +159,13 @@ build() {
         -DBUILD_REMOTEGUI=YES \
         -DBUILD_DAEMON=YES \
         -DBUILD_AMULECMD=YES \
+        -DBUILD_AMULEAPI=YES \
         -DBUILD_ED2K=YES \
+        -DBUILD_WEBSERVER=YES \
+        -DBUILD_CAS=YES \
+        -DBUILD_WXCAS=YES \
+        -DBUILD_ALC=YES \
+        -DBUILD_ALCC=YES \
         -DBUILD_TESTING=NO \
         -DENABLE_IP2COUNTRY=YES
 
@@ -109,6 +179,7 @@ build() {
     echo "==> Installing portable tree to ${PORTABLE_DIR}"
     rm -rf "${PORTABLE_DIR}"
     cmake --install "${BUILD_DIR}" --prefix "${PORTABLE_DIR}"
+    collect_licenses
 
     echo "==> Producing ${ZIP_NAME}"
     cd "$(dirname "${PORTABLE_DIR}")"
@@ -122,12 +193,102 @@ build() {
     echo "==> Produced ${DIST_DIR}/${ZIP_NAME} (${size_mb} MB)"
 }
 
-sign_zip() {
+installer() {
+    # NSIS isn't packaged for every MSYS2 environment (no clangarm64
+    # build at the time of writing), so the recommended path is the
+    # Windows-native installer from https://nsis.sourceforge.io/.
+    # MSYS2's default path-type=minimal drops the Windows PATH from
+    # the bash session — auto-discover at the standard install dir so
+    # callers (CI and dev machines alike) don't have to plumb $PATH.
+    if ! command -v makensis >/dev/null; then
+        for d in "/c/Program Files (x86)/NSIS" "/c/Program Files/NSIS"; do
+            if [[ -x "$d/makensis.exe" ]]; then
+                export PATH="$d:${PATH}"
+                break
+            fi
+        done
+    fi
+    if ! command -v makensis >/dev/null; then
+        echo "fatal: 'makensis' not on PATH and not found at standard install dirs." >&2
+        echo "       install NSIS 3.x from https://nsis.sourceforge.io/" >&2
+        echo "       (or 'choco install nsis'), then re-run." >&2
+        exit 1
+    fi
+
+    if [[ ! -d "${PORTABLE_DIR}" ]]; then
+        echo "fatal: portable tree ${PORTABLE_DIR} not found." >&2
+        echo "       run '$0' first to build the portable .zip payload." >&2
+        exit 1
+    fi
+    if [[ ! -x "${PORTABLE_DIR}/bin/amule.exe" ]]; then
+        echo "fatal: ${PORTABLE_DIR}/bin/amule.exe missing — portable tree is incomplete." >&2
+        exit 1
+    fi
+
+    # Copy the project license into the portable tree so the MUI2
+    # License page can reference a path under INSTROOT (keeps the
+    # installer self-contained and the .nsi relocatable).
+    cp "${REPO_ROOT}/docs/COPYING" "${PORTABLE_DIR}/COPYING.txt"
+
+    # Generate the per-language LangString block from po/<lang>.po so
+    # the aMule-specific installer strings (section names, component
+    # descriptions, MessageBox / DetailPrint texts) show up translated
+    # in every language the .po has a matching msgstr for. Output is a
+    # build artifact -- not committed -- consumed by installer.nsi via
+    # an `!include /NONFATAL`. MSYS2 ships the interpreter as `python`
+    # (no `python3` symlink in the base install), so try both names
+    # rather than hardcoding python3.
+    local PYTHON=""
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            PYTHON="$cand"
+            break
+        fi
+    done
+    if [[ -z "${PYTHON}" ]]; then
+        echo "fatal: 'python3' / 'python' not on PATH." >&2
+        echo "       MSYS2: 'pacman -S --needed python'" >&2
+        echo "       Debian/Ubuntu: 'apt install python3'" >&2
+        exit 1
+    fi
+    echo "==> Generating installer_strings_generated.nsh from po/ via ${PYTHON}"
+    "${PYTHON}" "${SCRIPT_DIR}/po-to-nsh.py" \
+        "${REPO_ROOT}/po" \
+        "${SCRIPT_DIR}/installer_strings_generated.nsh"
+
+    local out="${DIST_DIR}/${INSTALLER_NAME}"
+    rm -f "${out}"
+
+    echo "==> Producing ${INSTALLER_NAME}"
+    makensis \
+        "-DINSTROOT=${PORTABLE_DIR}" \
+        "-DARCH=${ARCH}" \
+        "-DVERSION=${VERSION}" \
+        "-DOUTFILE=${out}" \
+        "-DICONFILE=${REPO_ROOT}/amule.ico" \
+        "${SCRIPT_DIR}/installer.nsi"
+
+    local size_mb=$(( $(stat -c%s "${out}" 2>/dev/null || stat -f%z "${out}") / 1024 / 1024 ))
+    echo "==> Produced ${out} (${size_mb} MB)"
+
+    # Auto-sign when both secrets are populated; silent no-op otherwise.
+    if [[ -n "${WIN_CERT_PFX_BASE64:-}" && -n "${WIN_CERT_PASSWORD:-}" ]]; then
+        "${SCRIPT_DIR}/sign.sh" "${out}"
+    fi
+}
+
+sign_artifacts() {
     "${SCRIPT_DIR}/sign.sh" "${DIST_DIR}/${ZIP_NAME}"
+    # Sign the installer too when present, so a single `sign` covers
+    # both shipping artifacts.
+    if [[ -f "${DIST_DIR}/${INSTALLER_NAME}" ]]; then
+        "${SCRIPT_DIR}/sign.sh" "${DIST_DIR}/${INSTALLER_NAME}"
+    fi
 }
 
 case "${1:-build}" in
-    build) build ;;
-    sign)  sign_zip ;;
-    *)     usage ;;
+    build)     build ;;
+    installer) installer ;;
+    sign)      sign_artifacts ;;
+    *)         usage ;;
 esac

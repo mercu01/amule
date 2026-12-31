@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2003-2011 Barry Dunne (http://www.emule-project.net)
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -36,17 +36,21 @@ Any mod that changes anything within the Kademlia side will not be allowed to ad
 there client on the eMule forum..
 */
 
-#ifndef __INDEXED_H__
-#define __INDEXED_H__
+#ifndef INDEXED_H
+#define INDEXED_H
 
+#include <functional>
+#include <vector>
 
 #include "SearchManager.h"
 #include "Entry.h"
+#include <protocol/kad/Constants.h> // Needed for KADEMLIAMAXEXTRATAGBYTES
+#include "../utils/BackgroundLoad.h"
 
 class wxArrayString;
+class CFile;
 
-
-typedef std::list<Kademlia::CEntry*> CKadEntryPtrList;
+typedef std::list<Kademlia::CEntry *> CKadEntryPtrList;
 
 struct Source
 {
@@ -54,15 +58,14 @@ struct Source
 	CKadEntryPtrList entryList;
 };
 
-typedef std::list<Source*> CKadSourcePtrList;
-typedef std::map<Kademlia::CUInt128,Source*> CSourceKeyMap;
+typedef std::list<Source *> CKadSourcePtrList;
+typedef std::map<Kademlia::CUInt128, Source *> CSourceKeyMap;
 
 struct KeyHash
 {
 	Kademlia::CUInt128 keyID;
 	CSourceKeyMap m_Source_map;
 };
-
 
 struct SrcHash
 {
@@ -81,7 +84,8 @@ struct SSearchTerm
 	SSearchTerm();
 	~SSearchTerm();
 
-	enum ESearchTermType {
+	enum ESearchTermType
+	{
 		AND,
 		OR,
 		NOT,
@@ -95,19 +99,20 @@ struct SSearchTerm
 		OpNotEqual
 	} type;
 
-	CTag* tag;
-	wxArrayString* astr;
+	CTag *tag;
+	wxArrayString *astr;
 
-	SSearchTerm* left;
-	SSearchTerm* right;
+	SSearchTerm *left;
+	SSearchTerm *right;
 };
 
-typedef std::map<Kademlia::CUInt128,KeyHash*> KeyHashMap;
-typedef std::map<Kademlia::CUInt128,SrcHash*> SrcHashMap;
-typedef std::map<Kademlia::CUInt128,Load*> LoadMap;
+typedef std::map<Kademlia::CUInt128, KeyHash *> KeyHashMap;
+typedef std::map<Kademlia::CUInt128, SrcHash *> SrcHashMap;
+typedef std::map<Kademlia::CUInt128, Load *> LoadMap;
 
 ////////////////////////////////////////
-namespace Kademlia {
+namespace Kademlia
+{
 ////////////////////////////////////////
 
 class CKadUDPKey;
@@ -117,36 +122,102 @@ class CIndexed
 
 public:
 	CIndexed();
+	CIndexed(const wxString &directory, const CUInt128 &kadID);
+	using LoadState = CBackgroundLoad<std::unique_ptr<CIndexed>>::State;
+	void ProcessIndexLoad();
+	bool IsReady() const noexcept { return m_loadState == LoadState::Ready; }
+	LoadState GetLoadState() const noexcept { return m_loadState; }
+	CKeyEntry *CreateKeyEntry() { return new CKeyEntry(m_publishTracking); }
 	~CIndexed();
 
-	bool AddKeyword(const CUInt128& keyWordID, const CUInt128& sourceID, Kademlia::CKeyEntry* entry, uint8_t& load);
-	bool AddSources(const CUInt128& keyWordID, const CUInt128& sourceID, Kademlia::CEntry* entry, uint8_t& load);
-	bool AddNotes(const CUInt128& keyID, const CUInt128& sourceID, Kademlia::CEntry* entry, uint8_t& load);
-	bool AddLoad(const CUInt128& keyID, uint32_t time);
+	bool AddKeyword(const CUInt128 &keyWordID,
+		const CUInt128 &sourceID,
+		Kademlia::CKeyEntry *entry,
+		uint8_t &load);
+	bool AddSources(
+		const CUInt128 &keyWordID, const CUInt128 &sourceID, Kademlia::CEntry *entry, uint8_t &load);
+	bool AddNotes(
+		const CUInt128 &keyID, const CUInt128 &sourceID, Kademlia::CEntry *entry, uint8_t &load);
+	bool AddLoad(const CUInt128 &keyID, uint32_t time);
 	size_t GetFileKeyCount() const noexcept { return m_Keyword_map.size(); }
-	void SendValidKeywordResult(const CUInt128& keyID, const SSearchTerm* pSearchTerms, uint32_t ip, uint16_t port, bool oldClient, uint16_t startPosition, const CKadUDPKey& senderKey);
-	void SendValidSourceResult(const CUInt128& keyID, uint32_t ip, uint16_t port, uint16_t startPosition, uint64_t fileSize, const CKadUDPKey& senderKey);
-	void SendValidNoteResult(const CUInt128& keyID, uint32_t ip, uint16_t port, uint64_t fileSize, const CKadUDPKey& senderKey);
-	bool SendStoreRequest(const CUInt128& keyID);
+	void SendValidKeywordResult(const CUInt128 &keyID,
+		const SSearchTerm *pSearchTerms,
+		uint32_t ip,
+		uint16_t port,
+		bool oldClient,
+		uint16_t startPosition,
+		const CKadUDPKey &senderKey);
+	void SendValidSourceResult(const CUInt128 &keyID,
+		uint32_t ip,
+		uint16_t port,
+		uint16_t startPosition,
+		uint64_t fileSize,
+		const CKadUDPKey &senderKey);
+	void SendValidNoteResult(const CUInt128 &keyID,
+		uint32_t ip,
+		uint16_t port,
+		uint64_t fileSize,
+		const CKadUDPKey &senderKey);
+	bool SendStoreRequest(const CUInt128 &keyID);
+	//! Drops the keywords, sources and notes expired at @a now, and recounts them.
+	void Expire(time_t now);
+	//! Whether @a bytes more of unknown source tags fit in KADEMLIAMAXEXTRATAGBYTES.
+	bool HasRoomForExtraTags(uint32_t bytes) const noexcept
+	{
+		return m_extraTagBytes + bytes <= KADEMLIAMAXEXTRATAGBYTES;
+	}
+	uint32_t GetExtraTagBytes() const noexcept { return m_extraTagBytes; }
 	uint32_t m_totalIndexSource;
 	uint32_t m_totalIndexKeyword;
 	uint32_t m_totalIndexNotes;
 	uint32_t m_totalIndexLoad;
 
 private:
+	CIndexed(const wxString &directory, const CUInt128 &kadID, bool worker);
+	std::shared_ptr<CKeyEntry::PublishTracking> m_publishTracking;
+	std::unique_ptr<CBackgroundLoad<std::unique_ptr<CIndexed>>> m_loader;
+	LoadState m_loadState;
+	bool m_worker;
+	CUInt128 m_kadID;
+	enum class IndexPart
+	{
+		Load,
+		Keyword,
+		Source
+	};
+	std::vector<wxString> m_failedFiles;
+	std::vector<wxString> m_preservedFiles;
+	const wxString &PathOf(IndexPart part) const;
+	void ClearPart(IndexPart part);
+	void ReadLoadFile(const std::atomic<bool> &cancel);
+	void ReadKeywordFile(const std::atomic<bool> &cancel);
+	void ReadKeywordEntry(CFile &file,
+		uint32_t version,
+		const CUInt128 &keyID,
+		const CUInt128 &sourceID,
+		const std::atomic<bool> &cancel);
+	void ReadSourceFile(const std::atomic<bool> &cancel);
+	void ReadSourceEntry(CFile &file, const CUInt128 &keyID, const CUInt128 &sourceID);
+	void SaveIndexFile(const wxString &path, const std::function<void(CFile &)> &write);
+	void Clear();
+	void WriteFile();
 	time_t m_lastClean;
 	KeyHashMap m_Keyword_map;
 	SrcHashMap m_Sources_map;
 	SrcHashMap m_Notes_map;
 	LoadMap m_Load_map;
-	static wxString m_sfilename;
-	static wxString m_kfilename;
-	static wxString m_loadfilename;
-	void ReadFile();
+	wxString m_sfilename;
+	wxString m_kfilename;
+	wxString m_loadfilename;
+	void ReadFile(const std::atomic<bool> &cancel);
 	void Clean();
+	static void CleanSources(
+		SrcHashMap &map, time_t now, uint32_t &total, uint32_t &removed, uint32_t &extraBytes);
+	//! Unknown tag bytes of the stored sources. Grows on insert, recounted by Expire().
+	uint32_t m_extraTagBytes = 0;
 };
 
-} // End namespace
+} // namespace Kademlia
 
-#endif //__INDEXED_H__
+#endif // INDEXED_H
 // File_checked_for_headers

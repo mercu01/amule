@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2003-2011 Barry Dunne (http://www.emule-project.net)
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -39,6 +39,9 @@ there client on the eMule forum..
 #include <wx/wx.h>
 
 #include "Search.h"
+#include "../utils/LookupDiagnostics.h"
+#include <algorithm>
+#include "../../GetTickCount.h"
 #include <common/Macros.h>
 
 #include "Indexed.h"
@@ -46,9 +49,9 @@ there client on the eMule forum..
 #include "../routing/Contact.h"
 #include "../../MemFile.h"
 #include "../../Logger.h"
-#include "../../RandomFunctions.h"		// Needed for GetRandomUInt128()
-#include "../../OtherFunctions.h"		// Needed for DeleteContents()
-#include "../../CompilerSpecific.h"		// Needed for __FUNCTION__
+#include "../../RandomFunctions.h"  // Needed for GetRandomUInt128()
+#include "../../OtherFunctions.h"   // Needed for DeleteContents()
+#include "../../CompilerSpecific.h" // Needed for __FUNCTION__
 
 #include <wx/tokenzr.h>
 
@@ -56,41 +59,60 @@ there client on the eMule forum..
 using namespace Kademlia;
 ////////////////////////////////////////
 
-// Top bit reserved for Kad-allocated IDs; ed2k Local/Global IDs
-// (CSearchDlg::StartNewSearch) live in the bottom half. Keeps the
-// two ID spaces from ever colliding regardless of session length.
+// Top bit reserved for Kad-allocated IDs; ed2k Local/Global IDs (CSearchDlg::StartNewSearch) live
+// in the bottom half, so the two ID spaces cannot collide however long the session runs.
 #define SEARCH_ID_KAD_MASK 0x80000000
-uint32_t  CSearchManager::m_nextID = SEARCH_ID_KAD_MASK;
+uint32_t CSearchManager::m_nextID = SEARCH_ID_KAD_MASK;
 SearchMap CSearchManager::m_searches;
 
 bool CSearchManager::IsSearching(uint32_t searchID) noexcept
 {
-	// Check if this searchID is within the searches
 	for (SearchMap::const_iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
-		if (it->second->GetSearchID() == searchID) {
+		if (it->second->HasSearchID() && it->second->GetSearchID() == searchID) {
 			return true;
 		}
 	}
 	return false;
 }
 
-bool CSearchManager::RequestMoreResults(uint32_t searchID)
+bool CSearchManager::RequestMoreResults(uint32_t searchID, bool *out_fired)
 {
-	// Linear scan because m_searches is keyed by target hash, not
-	// searchID.  CSearch counts at any one time are tiny (one per active
-	// user search plus internal lookups), so the scan cost is negligible.
+	if (out_fired) {
+		*out_fired = false;
+	}
+	// Linear scan because m_searches is keyed by target hash, not searchID. CSearch counts are
+	// tiny at any one time (one per active user search plus internal lookups), so the scan cost
+	// is negligible.
 	for (SearchMap::iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
-		if (it->second->GetSearchID() == searchID) {
-			return it->second->RequestMoreResults();
+		if (it->second->HasSearchID() && it->second->GetSearchID() == searchID) {
+			const bool fired = it->second->RequestMoreResults();
+			if (out_fired) {
+				*out_fired = fired;
+			}
+			// Evaluated AFTER the attempt, and or-ed with it: the reask that consumes
+			// the last of the budget really happened, but leaves CanReaskMore() false.
+			// Reporting that as a refusal would have every client disable its control
+			// on a success.
+			return fired || it->second->CanReaskMore();
 		}
 	}
+	// No live search carries that id -- it finished and was deleted, taking
+	// m_responded / m_tried / m_requestedMoreNodes with it. Terminal.
 	return false;
 }
-
 
 bool CSearchManager::IsKadSearch(uint32_t searchID)
 {
 	for (SearchMap::const_iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
+		// Skip searches that were never given an id. Their m_searchID is the constructor's
+		// 0xFFFFFFFF, which is also the single bucket every pre-multi-search EC client
+		// reuses for all of its searches -- so without this an ordinary node lookup, buddy
+		// lookup or UDP firewall check answers "yes, that is a running Kad search" for a
+		// legacy client's ed2k search, and the whole per-id lifecycle follows. Only
+		// PrepareFindKeywords and PrepareLookup assign an id.
+		if (!it->second->HasSearchID()) {
+			continue;
+		}
 		if (it->second->GetSearchID() == searchID) {
 			return true;
 		}
@@ -98,55 +120,85 @@ bool CSearchManager::IsKadSearch(uint32_t searchID)
 	return false;
 }
 
-
 void CSearchManager::StopSearch(uint32_t searchID, bool delayDelete)
 {
-	// Stop a specific searchID
 	for (SearchMap::iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
-		if (it->second->GetSearchID() == searchID) {
+		if (it->second->HasSearchID() && it->second->GetSearchID() == searchID) {
 			// Do not delete as we want to get a chance for late packets to be processed.
 			if (delayDelete) {
 				it->second->PrepareToStop();
 			} else {
-				// Delete this search now.
-				// If this method is changed to continue looping, take care of the iterator as we will already
-				// be pointing to the next entry and the for-loop could cause you to iterate past the end.
-				delete it->second;
-				m_searches.erase(it++);
+				DeleteSearch(it);
 			}
 			return;
 		}
 	}
 }
 
-void CSearchManager::StopAllSearches()
+void CSearchManager::DeleteSearch(SearchMap::iterator it)
 {
-	// Stop and delete all searches.
-	DeleteContents(m_searches);
+	// Destructors notify the GUI and core synchronously. Those callbacks may
+	// query the registry, so no entry may point at an object being destroyed.
+	auto search = std::move(it->second);
+	m_searches.erase(it);
+	// Diagnostics must never prevent search cleanup or retain an object in the registry.
+	try {
+		RememberLookup(*search);
+	} catch (...) {
+	}
 }
 
-bool CSearchManager::StartSearch(CSearch* search)
+void CSearchManager::StopAllSearches()
 {
-	// A search object was created, now try to start the search.
-	if (AlreadySearchingFor(search->GetTarget())) {
-		// There was already a search in progress with this target.
-		delete search;
+	SearchMap stopped;
+	stopped.swap(m_searches);
+	for (const auto &item : stopped) {
+		try {
+			RememberLookup(*item.second);
+		} catch (...) {
+		}
+	}
+	// Every search is invisible before the first destructor invokes a callback.
+}
+
+bool CSearchManager::StartSearch(CSearch *search)
+{
+	std::unique_ptr<CSearch> owned(search);
+	const auto target = search->GetTarget();
+	if (AlreadySearchingFor(target)) {
 		return false;
 	}
-	// Add to the search map
-	m_searches[search->GetTarget()] = search;
-	// Start the search.
-	search->Go();
+	// Keep local ownership if registration rejects a duplicate target.
+	const bool inserted = m_searches.try_emplace(target, std::move(owned)).second;
+	if (!inserted) {
+		return false;
+	}
+	try {
+		search->Go();
+	} catch (...) {
+		// Go can throw after registration. Detach before freeing the search,
+		// otherwise the next response/stop would dereference a dangling entry.
+		// Go may invoke callbacks: do not reuse an iterator across that boundary.
+		const auto registered = m_searches.find(target);
+		if (registered != m_searches.end() && registered->second.get() == search) {
+			DeleteSearch(registered);
+		}
+		throw;
+	}
 	return true;
 }
 
-CSearch* CSearchManager::PrepareFindKeywords(const wxString& keyword, uint32_t searchTermsDataSize, const uint8_t *searchTermsData, uint32_t searchid)
+CSearch *CSearchManager::PrepareFindKeywords(const wxString &keyword,
+	uint32_t searchTermsDataSize,
+	const uint8_t *searchTermsData,
+	uint32_t searchid)
 {
 	// Create a keyword search object.
-	CSearch *s = new CSearch;
+	auto s = std::make_unique<CSearch>();
 	try {
 		// Set search to a keyword type.
 		s->SetSearchTypes(CSearch::KEYWORD);
+		s->m_lookupKeyword = keyword;
 
 		// Make sure we have a keyword list
 		GetWords(keyword, &s->m_words, true);
@@ -162,35 +214,33 @@ CSearch* CSearchManager::PrepareFindKeywords(const wxString& keyword, uint32_t s
 		// GonoszTopi - seconded
 		KadGetKeywordHash(wstrKeyword, &s->m_target);
 
-		// Verify that we are not already searching for this target.
-		if (AlreadySearchingFor(s->m_target)) {
+		// Kad routes replies by target. Never preempt another client's search.
+		s->SetSearchTermData(searchTermsDataSize, searchTermsData);
+		if (m_searches.find(s->m_target) != m_searches.end()) {
 			throw _("Kademlia: Search keyword is already on search list: ") + wstrKeyword;
 		}
 
-		s->SetSearchTermData(searchTermsDataSize, searchTermsData);
 		// Inc our searchID
 		// If called from external client use predefined search id
-		s->SetSearchID((searchid & 0xffffff00) == 0xffffff00 ? searchid : (++m_nextID | SEARCH_ID_KAD_MASK));
-		// Insert search into map
-		m_searches[s->GetTarget()] = s;
-		// Start search
-		s->Go();
-	} catch (const CEOFException& err) {
-		delete s;
-		wxString strError = "CEOFException in " + wxString::FromAscii(__FUNCTION__) + ": " + err.what();
+		s->SetSearchID(
+			(searchid & 0xffffff00) == 0xffffff00 ? searchid : (++m_nextID | SEARCH_ID_KAD_MASK));
+		CSearch *started = s.get();
+		if (!StartSearch(s.release())) {
+			throw wxString(_("Kademlia: Search keyword is already on search list: ")) + keyword;
+		}
+		return started;
+	} catch (const CEOFException &err) {
+		wxString strError =
+			"CEOFException in " + wxString::FromAscii(__FUNCTION__) + ": " + err.what();
 		throw strError;
-	} catch (const CInvalidPacket& err) {
-		delete s;
-		wxString strError = "CInvalidPacket exception in " + wxString::FromAscii(__FUNCTION__) + ": " + err.what();
+	} catch (const CInvalidPacket &err) {
+		wxString strError = "CInvalidPacket exception in " + wxString::FromAscii(__FUNCTION__) +
+				    ": " + err.what();
 		throw strError;
-	} catch (...) {
-		delete s;
-		throw;
 	}
-	return s;
 }
 
-CSearch* CSearchManager::PrepareLookup(uint32_t type, bool start, const CUInt128& id)
+CSearch *CSearchManager::PrepareLookup(uint32_t type, bool start, const CUInt128 &id)
 {
 	// Prepare a kad lookup.
 	// Make sure this target is not already in progress.
@@ -199,41 +249,39 @@ CSearch* CSearchManager::PrepareLookup(uint32_t type, bool start, const CUInt128
 	}
 
 	// Create a new search.
-	CSearch *s = new CSearch;
+	auto s = std::make_unique<CSearch>();
 
 	// Set type and target.
 	s->SetSearchTypes(type);
 	s->SetTargetID(id);
 
 	try {
-		switch(type) {
-			case CSearch::STOREKEYWORD:
-				if (!Kademlia::CKademlia::GetIndexed()->SendStoreRequest(id)) {
-					delete s;
-					return NULL;
-				}
-				break;
+		switch (type) {
+		case CSearch::STOREKEYWORD:
+			if (!Kademlia::CKademlia::GetIndexed()->SendStoreRequest(id)) {
+				return NULL;
+			}
+			break;
 		}
 
 		s->SetSearchID((++m_nextID | SEARCH_ID_KAD_MASK));
 		if (start) {
-			m_searches[id] = s;
-			s->Go();
+			CSearch *started = s.get();
+			return StartSearch(s.release()) ? started : nullptr;
 		}
-	} catch (const CEOFException& DEBUG_ONLY(err)) {
-		delete s;
-		AddDebugLogLineN(logKadSearch, "CEOFException in CSearchManager::PrepareLookup: " + err.what());
+	} catch (const CEOFException &DEBUG_ONLY(err)) {
+		AddDebugLogLineN(
+			logKadSearch, "CEOFException in CSearchManager::PrepareLookup: " + err.what());
 		return NULL;
 	} catch (...) {
 		AddDebugLogLineN(logKadSearch, "Exception in CSearchManager::PrepareLookup");
-		delete s;
 		throw;
 	}
 
-	return s;
+	return s.release();
 }
 
-void CSearchManager::FindNode(const CUInt128& id, bool complete)
+void CSearchManager::FindNode(const CUInt128 &id, bool complete)
 {
 	// Do a node lookup.
 	CSearch *s = new CSearch;
@@ -246,7 +294,7 @@ void CSearchManager::FindNode(const CUInt128& id, bool complete)
 	StartSearch(s);
 }
 
-bool CSearchManager::IsFWCheckUDPSearch(const CUInt128& target)
+bool CSearchManager::IsFWCheckUDPSearch(const CUInt128 &target)
 {
 	// Check if this target is in the search map.
 	SearchMap::const_iterator it = m_searches.find(target);
@@ -256,18 +304,17 @@ bool CSearchManager::IsFWCheckUDPSearch(const CUInt128& target)
 	return false;
 }
 
-void CSearchManager::GetWords(const wxString& str, WordList *words, bool allowDuplicates)
+void CSearchManager::GetWords(const wxString &str, WordList *words, bool allowDuplicates)
 {
 	wxString current_word;
 	wxStringTokenizer tkz(str, GetInvalidKeywordChars());
 	while (tkz.HasMoreTokens()) {
 		current_word = tkz.GetNextToken();
-		// TODO: We'd need a safe way to determine if a sequence which contains only 3 chars is a real word.
-		// Currently we do this by evaluating the UTF-8 byte count. This will work well for Western locales,
-		// AS LONG AS the min. byte count is 3(!). If the byte count is once changed to 2, this will not
-		// work properly any longer because there are a lot of Western characters which need 2 bytes in UTF-8.
-		// Maybe we need to evaluate the Unicode character values itself whether the characters are located
-		// in code ranges where single characters are known to represent words.
+		// TODO: we need a safe way to tell whether a 3-character sequence is a real word.
+		// For now we go by the UTF-8 byte count, which works for Western locales AS LONG AS
+		// the minimum byte count is 3(!). At 2 it breaks, many Western characters needing 2
+		// bytes in UTF-8. Evaluating the Unicode character values, and whether they sit in
+		// ranges where single characters are words, may be the answer.
 		if (strlen((const char *)(current_word.utf8_str())) >= 3) {
 			current_word.MakeLower();
 			if (!allowDuplicates) {
@@ -286,140 +333,131 @@ void CSearchManager::JumpStart()
 	SearchMap::iterator next_it = m_searches.begin();
 	while (next_it != m_searches.end()) {
 		SearchMap::iterator current_it = next_it++; /* don't change this to a ++next_it! */
-		switch(current_it->second->GetSearchTypes()){
-			case CSearch::FILE: {
-				if (current_it->second->m_created + SEARCHFILE_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHFILE_TOTAL ||
-					   current_it->second->m_created + SEARCHFILE_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+		switch (current_it->second->GetSearchTypes()) {
+		case CSearch::FILE: {
+			if (current_it->second->m_created + SEARCHFILE_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHFILE_TOTAL ||
+				   current_it->second->m_created + SEARCHFILE_LIFETIME - SEC(20) < now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::KEYWORD: {
-				if (current_it->second->m_created + SEARCHKEYWORD_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHKEYWORD_TOTAL ||
-					   current_it->second->m_created + SEARCHKEYWORD_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::KEYWORD: {
+			if (current_it->second->m_created + SEARCHKEYWORD_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHKEYWORD_TOTAL ||
+				   current_it->second->m_created + SEARCHKEYWORD_LIFETIME - SEC(20) < now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::NOTES: {
-				if (current_it->second->m_created + SEARCHNOTES_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHNOTES_TOTAL ||
-					   current_it->second->m_created + SEARCHNOTES_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::NOTES: {
+			if (current_it->second->m_created + SEARCHNOTES_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHNOTES_TOTAL ||
+				   current_it->second->m_created + SEARCHNOTES_LIFETIME - SEC(20) < now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::FINDBUDDY: {
-				if (current_it->second->m_created + SEARCHFINDBUDDY_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHFINDBUDDY_TOTAL ||
-					   current_it->second->m_created + SEARCHFINDBUDDY_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::FINDBUDDY: {
+			if (current_it->second->m_created + SEARCHFINDBUDDY_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHFINDBUDDY_TOTAL ||
+				   current_it->second->m_created + SEARCHFINDBUDDY_LIFETIME - SEC(20) < now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::FINDSOURCE: {
-				if (current_it->second->m_created + SEARCHFINDSOURCE_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHFINDSOURCE_TOTAL ||
-					   current_it->second->m_created + SEARCHFINDSOURCE_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::FINDSOURCE: {
+			if (current_it->second->m_created + SEARCHFINDSOURCE_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHFINDSOURCE_TOTAL ||
+				   current_it->second->m_created + SEARCHFINDSOURCE_LIFETIME - SEC(20) <
+					   now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::NODE:
-			case CSearch::NODESPECIAL:
-			case CSearch::NODEFWCHECKUDP: {
-				if (current_it->second->m_created + SEARCHNODE_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::NODE:
+		case CSearch::NODESPECIAL:
+		case CSearch::NODEFWCHECKUDP: {
+			if (current_it->second->m_created + SEARCHNODE_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::NODECOMPLETE: {
-				if (current_it->second->m_created + SEARCHNODE_LIFETIME < now) {
-					// Tell Kad it can start publishing.
-					CKademlia::GetPrefs()->SetPublish(true);
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if ((current_it->second->m_created + SEARCHNODECOMP_LIFETIME < now) &&
-					   (current_it->second->GetAnswers() > SEARCHNODECOMP_TOTAL)) {
-					// Tell Kad it can start publishing.
-					CKademlia::GetPrefs()->SetPublish(true);
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::NODECOMPLETE: {
+			if (current_it->second->m_created + SEARCHNODE_LIFETIME < now) {
+				// Tell Kad it can start publishing.
+				CKademlia::GetPrefs()->SetPublish(true);
+				DeleteSearch(current_it);
+			} else if ((current_it->second->m_created + SEARCHNODECOMP_LIFETIME < now) &&
+				   (current_it->second->GetAnswers() > SEARCHNODECOMP_TOTAL)) {
+				// Tell Kad it can start publishing.
+				CKademlia::GetPrefs()->SetPublish(true);
+				DeleteSearch(current_it);
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::STOREFILE: {
-				if (current_it->second->m_created + SEARCHSTOREFILE_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHSTOREFILE_TOTAL ||
-					   current_it->second->m_created + SEARCHSTOREFILE_LIFETIME - SEC(20) < now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::STOREFILE: {
+			if (current_it->second->m_created + SEARCHSTOREFILE_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHSTOREFILE_TOTAL ||
+				   current_it->second->m_created + SEARCHSTOREFILE_LIFETIME - SEC(20) < now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::STOREKEYWORD: {
-				if (current_it->second->m_created + SEARCHSTOREKEYWORD_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHSTOREKEYWORD_TOTAL ||
-					   current_it->second->m_created + SEARCHSTOREKEYWORD_LIFETIME - SEC(20)< now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::STOREKEYWORD: {
+			if (current_it->second->m_created + SEARCHSTOREKEYWORD_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHSTOREKEYWORD_TOTAL ||
+				   current_it->second->m_created + SEARCHSTOREKEYWORD_LIFETIME - SEC(20) <
+					   now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			case CSearch::STORENOTES: {
-				if (current_it->second->m_created + SEARCHSTORENOTES_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else if (current_it->second->GetAnswers() > SEARCHSTORENOTES_TOTAL ||
-					   current_it->second->m_created + SEARCHSTORENOTES_LIFETIME - SEC(20)< now) {
-					current_it->second->PrepareToStop();
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		case CSearch::STORENOTES: {
+			if (current_it->second->m_created + SEARCHSTORENOTES_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else if (current_it->second->GetAnswers() > SEARCHSTORENOTES_TOTAL ||
+				   current_it->second->m_created + SEARCHSTORENOTES_LIFETIME - SEC(20) <
+					   now) {
+				current_it->second->PrepareToStop();
+			} else {
+				current_it->second->JumpStart();
 			}
-			default: {
-				if (current_it->second->m_created + SEARCH_LIFETIME < now) {
-					delete current_it->second;
-					m_searches.erase(current_it);
-				} else {
-					current_it->second->JumpStart();
-				}
-				break;
+			break;
+		}
+		default: {
+			if (current_it->second->m_created + SEARCH_LIFETIME < now) {
+				DeleteSearch(current_it);
+			} else {
+				current_it->second->JumpStart();
 			}
+			break;
+		}
 		}
 	}
 }
@@ -434,33 +472,33 @@ void CSearchManager::UpdateStats() noexcept
 	uint8_t m_totalStoreNotes = 0;
 
 	for (SearchMap::const_iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
-		switch(it->second->GetSearchTypes()){
-			case CSearch::FILE: {
-				m_totalFile++;
-				break;
-			}
-			case CSearch::STOREFILE: {
-				m_totalStoreSrc++;
-				break;
-			}
-			case CSearch::STOREKEYWORD:	{
-				m_totalStoreKey++;
-				break;
-			}
-			case CSearch::FINDSOURCE: {
-				m_totalSource++;
-				break;
-			}
-			case CSearch::STORENOTES: {
-				m_totalStoreNotes++;
-				break;
-			}
-			case CSearch::NOTES: {
-				m_totalNotes++;
-				break;
-			}
-			default:
-				break;
+		switch (it->second->GetSearchTypes()) {
+		case CSearch::FILE: {
+			m_totalFile++;
+			break;
+		}
+		case CSearch::STOREFILE: {
+			m_totalStoreSrc++;
+			break;
+		}
+		case CSearch::STOREKEYWORD: {
+			m_totalStoreKey++;
+			break;
+		}
+		case CSearch::FINDSOURCE: {
+			m_totalSource++;
+			break;
+		}
+		case CSearch::STORENOTES: {
+			m_totalStoreNotes++;
+			break;
+		}
+		case CSearch::NOTES: {
+			m_totalNotes++;
+			break;
+		}
+		default:
+			break;
 		}
 	}
 
@@ -473,13 +511,13 @@ void CSearchManager::UpdateStats() noexcept
 	prefs->SetTotalStoreNotes(m_totalStoreNotes);
 }
 
-void CSearchManager::ProcessPublishResult(const CUInt128& target, const uint8_t load, const bool loadResponse)
+void CSearchManager::ProcessPublishResult(const CUInt128 &target, const uint8_t load, const bool loadResponse)
 {
 	// We tried to publish some info and got a result.
 	CSearch *s = NULL;
 	SearchMap::const_iterator it = m_searches.find(target);
 	if (it != m_searches.end()) {
-		s = it->second;
+		s = it->second.get();
 	}
 
 	// Result could be very late and store deleted, abort.
@@ -488,33 +526,35 @@ void CSearchManager::ProcessPublishResult(const CUInt128& target, const uint8_t 
 	}
 
 	switch (s->GetSearchTypes()) {
-		case CSearch::STOREKEYWORD: {
-			if (loadResponse) {
-				s->UpdateNodeLoad(load);
-			}
-			break;
+	case CSearch::STOREKEYWORD: {
+		if (loadResponse) {
+			s->UpdateNodeLoad(load);
 		}
-		case CSearch::STOREFILE:
-		case CSearch::STORENOTES:
-			break;
+		break;
+	}
+	case CSearch::STOREFILE:
+	case CSearch::STORENOTES:
+		break;
 	}
 
 	s->m_answers++;
 }
 
-void CSearchManager::ProcessResponse(const CUInt128& target, uint32_t fromIP, uint16_t fromPort, ContactList *results)
+void CSearchManager::ProcessResponse(
+	const CUInt128 &target, uint32_t fromIP, uint16_t fromPort, ContactList *results)
 {
 	// We got a response to a kad lookup.
 	CSearch *s = NULL;
 	SearchMap::const_iterator it = m_searches.find(target);
 	if (it != m_searches.end()) {
-		s = it->second;
+		s = it->second.get();
 	}
 
 	// If this search was deleted before this response, delete contacts and abort, otherwise process them.
 	if (s == NULL) {
 		AddDebugLogLineN(logKadSearch,
-			"Search either never existed or receiving late results (CSearchManager::ProcessResponse)");
+			"Search either never existed or receiving late results "
+			"(CSearchManager::ProcessResponse)");
 		DeleteContents(*results);
 	} else {
 		s->ProcessResponse(fromIP, fromPort, results);
@@ -522,25 +562,27 @@ void CSearchManager::ProcessResponse(const CUInt128& target, uint32_t fromIP, ui
 	delete results;
 }
 
-void CSearchManager::ProcessResult(const CUInt128& target, const CUInt128& answer, TagPtrList *info)
+void CSearchManager::ProcessResult(
+	const CUInt128 &target, const CUInt128 &answer, TagPtrList *info, uint32_t fromIP, uint16_t fromPort)
 {
 	// We have results for a request for info.
 	CSearch *s = NULL;
 	SearchMap::const_iterator it = m_searches.find(target);
 	if (it != m_searches.end()) {
-		s = it->second;
+		s = it->second.get();
 	}
 
 	// If this search was deleted before these results, delete contacts and abort, otherwise process them.
 	if (s == NULL) {
 		AddDebugLogLineN(logKadSearch,
-			"Search either never existed or receiving late results (CSearchManager::ProcessResult)");
+			"Search either never existed or receiving late results "
+			"(CSearchManager::ProcessResult)");
 	} else {
-		s->ProcessResult(answer, info);
+		s->ProcessResult(answer, info, fromIP, fromPort);
 	}
 }
 
-bool CSearchManager::FindNodeSpecial(const CUInt128& id, CKadClientSearcher *requester)
+bool CSearchManager::FindNodeSpecial(const CUInt128 &id, CKadClientSearcher *requester)
 {
 	// Do a node lookup.
 	AddDebugLogLineN(logKadSearch, "Starting NODESPECIAL Kad Search for " + id.ToHexString());
@@ -562,7 +604,7 @@ bool CSearchManager::FindNodeFWCheckUDP()
 	return StartSearch(search);
 }
 
-void CSearchManager::CancelNodeSpecial(CKadClientSearcher* requester)
+void CSearchManager::CancelNodeSpecial(CKadClientSearcher *requester)
 {
 	// Stop a specific nodespecialsearch
 	for (SearchMap::iterator it = m_searches.begin(); it != m_searches.end(); ++it) {
@@ -584,3 +626,67 @@ void CSearchManager::CancelNodeFWCheckUDPSearch()
 	}
 }
 // File_checked_for_headers
+
+namespace
+{
+std::deque<LookupSnapshot> s_recentLookups;
+}
+
+void CSearchManager::RememberLookup(CSearch &search)
+{
+	if (search.GetLookupTrace().Peers().empty()) {
+		return;
+	}
+	if (s_recentLookups.size() == MaxLookupHistory) {
+		s_recentLookups.pop_front();
+	}
+	s_recentLookups.push_back({ search.GetSearchTypes(),
+		search.GetTarget().ToHexString(),
+		search.m_lookupKeyword,
+		search.GetLookupStarted(),
+		::GetTickCount64(),
+		std::move(search.m_lookupTrace) });
+}
+
+void CSearchManager::GetLookupSnapshots(
+	std::vector<LookupSnapshot> &active, std::deque<LookupSnapshot> &recent)
+{
+	std::vector<const CSearch *> searches;
+	searches.reserve(m_searches.size());
+	for (const auto &item : m_searches) {
+		searches.push_back(item.second.get());
+	}
+	std::sort(searches.begin(), searches.end(), [](const CSearch *a, const CSearch *b) {
+		return a->GetLookupStarted() > b->GetLookupStarted();
+	});
+	if (searches.size() > MaxLookupHistory) {
+		searches.resize(MaxLookupHistory);
+	}
+	active.clear();
+	active.reserve(searches.size());
+	for (const auto *search : searches) {
+		active.push_back({ search->GetSearchTypes(),
+			search->GetTarget().ToHexString(),
+			search->m_lookupKeyword,
+			search->GetLookupStarted(),
+			0,
+			search->GetLookupTrace() });
+	}
+	recent = s_recentLookups;
+}
+
+wxString CSearchManager::GetLookupDiagnostics()
+{
+	std::vector<LookupSnapshot> active;
+	std::deque<LookupSnapshot> recent;
+	GetLookupSnapshots(active, recent);
+	return FormatLookupDiagnostics(MakeLookupReports(active, recent, ::GetTickCount64()));
+}
+
+void CSearchManager::ProcessResultReply(const CUInt128 &target, uint32_t fromIP, uint16_t fromPort)
+{
+	const auto found = m_searches.find(target);
+	if (found != m_searches.end()) {
+		found->second->m_lookupTrace.ItemReply({ fromIP, fromPort });
+	}
+}

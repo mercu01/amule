@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -26,35 +26,51 @@
 #define MULETEXTCTRL_H
 
 #include <wx/textctrl.h>
-
+#include <wx/colour.h>
 
 class wxCommandEvent;
 class wxMouseEvent;
-
+class wxFocusEvent;
 
 /**
- * This class is a slightly improved wxTextCtrl that supports the traditional
- * popup-menu usually provided by text-ctrls. It provides the following options:
- *  - Cut
- *  - Copy
- *  - Paste
- *  - Clear
- *  - Select All
- *
- * Other than that, it acts exactly like an ordinary wxTextCtrl.
+ * A slightly improved wxTextCtrl that offers the traditional text-control popup menu -- Cut, Copy,
+ * Paste, Clear, Select All. Otherwise it acts exactly like an ordinary wxTextCtrl.
  */
 class CMuleTextCtrl : public wxTextCtrl
 {
 public:
 	/**
-	 * Constructor is identical to the wxTextCtrl one.
+	 * Identical to the wxTextCtrl constructor.
 	 */
-	CMuleTextCtrl(wxWindow* parent, wxWindowID id, const wxString& value = "", const wxPoint& pos = wxDefaultPosition, const wxSize& size = wxDefaultSize, long style = 0, const wxValidator& validator = wxDefaultValidator, const wxString& name = wxTextCtrlNameStr);
+	CMuleTextCtrl(wxWindow *parent,
+		wxWindowID id,
+		const wxString &value = "",
+		const wxPoint &pos = wxDefaultPosition,
+		const wxSize &size = wxDefaultSize,
+		long style = 0,
+		const wxValidator &validator = wxDefaultValidator,
+		const wxString &name = wxTextCtrlNameStr);
+
+	virtual ~CMuleTextCtrl() {};
 
 	/**
-	 * Destructor, which currently does nothing.
+	 * Enable a grey placeholder shown while the control is empty and unfocused, cleared
+	 * automatically on focus or typing. Works on all platforms, unlike wxTextCtrl::SetHint(),
+	 * which does nothing for multi-line controls under GTK/MSW.
 	 */
-	virtual ~CMuleTextCtrl() {};
+	void SetPlaceholder(const wxString &hint);
+
+	/**
+	 * True while the placeholder text is being displayed, i.e. the user has not entered
+	 * anything. Callers reading the value should treat this as an empty control.
+	 */
+	bool IsShowingPlaceholder() const { return m_showingPlaceholder; }
+
+	/**
+	 * Re-show the placeholder if the control is empty and unfocused. Call after
+	 * programmatically clearing the value.
+	 */
+	void RefreshPlaceholder();
 
 #ifdef __WXMAC__
 	/**
@@ -65,35 +81,42 @@ public:
 
 protected:
 	/**
-	 * This function takes care of creating the popup-menu.
-	 *
-	 * Please note that by using the RIGHT_DOWN event, I'm disabling the second
-	 * type of selection that the wxTextCtrl supports. However, I frankly only
-	 * noticed that second selection type while implementing this, so I doubt
-	 * that anyone will be missing it ...
+	 * Creates the popup menu. Using the RIGHT_DOWN event disables the second kind of selection
+	 * wxTextCtrl supports, which is obscure enough that nobody is likely to miss it.
 	 */
-	void OnRightDown( wxMouseEvent& evt );
+	void OnRightDown(wxMouseEvent &evt);
 
 	/**
-	 * This function takes care of pasting text.
-	 *
-	 * Please note that it is only needed because wxMenu disallows enabling and
-	 * disabling of items that use the predefined wxID_PASTE id. This is the
-	 * only one of the already provided commands we need to override, since the
-	 * others already work just fine.
+	 * Pastes text. Only needed because wxMenu disallows enabling and disabling of items using
+	 * the predefined wxID_PASTE id; the other provided commands work as they are.
 	 */
-	void OnPaste( wxCommandEvent& evt );
+	void OnPaste(wxCommandEvent &evt);
 
 	/**
-	 * This functions takes care of selecting all text.
+	 * Selects all text.
 	 */
-	void OnSelAll( wxCommandEvent& evt );
+	void OnSelAll(wxCommandEvent &evt);
 
 	/**
-	 * This functions takes care of clearing the text.
+	 * Clears the text.
 	 */
-	void OnClear( wxCommandEvent& evt );
+	void OnClear(wxCommandEvent &evt);
 
+	/**
+	 * Placeholder focus handlers: clear the hint when the control gains focus, restore it on
+	 * blur if the user left the control empty.
+	 */
+	void OnSetFocus(wxFocusEvent &evt);
+	void OnKillFocus(wxFocusEvent &evt);
+
+private:
+	void ApplyPlaceholder();
+	void RemovePlaceholder();
+
+	wxString m_placeholder;
+	wxColour m_normalColour;
+	bool m_hasPlaceholder = false;
+	bool m_showingPlaceholder = false;
 
 	wxDECLARE_EVENT_TABLE();
 };

@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -23,12 +23,10 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-#ifndef __RC4ENCRYPT_H__
-#define __RC4ENCRYPT_H__
-
+#ifndef RC4ENCRYPT_H
+#define RC4ENCRYPT_H
 
 #include <vector>
-
 
 #include "Types.h"
 #include <common/StringFunctions.h>
@@ -45,7 +43,6 @@ struct RC4_Key_Struct
 	uint8 byY;
 };
 
-
 class CRC4EncryptableBuffer : public CMemFile
 {
 public:
@@ -56,21 +53,21 @@ public:
 	~CRC4EncryptableBuffer();
 
 	// Appends to the end, checking encrypted state.
-	void Append(const uint8* buffer, int n);
+	void Append(const uint8 *buffer, int n);
 
 	// Sets the encryption key
-	void SetKey(const MD5Sum& keyhash, bool bSkipDiscard = false);
+	void SetKey(const MD5Sum &keyhash, bool bSkipDiscard = false);
 
-	// RC4 encrypts the internal buffer. Marks it as encrypted, any other further call
-	// to add data, as Append(), must assert if the inner data is encrypted.
-	// Make sure to check SetKey has been called!
+	// RC4 encrypts the internal buffer and marks it encrypted; any further call adding data,
+	// such as Append(), must assert if the inner data is encrypted. Make sure SetKey has been
+	// called.
 	void Encrypt();
 
 	// RC4 encrypts an external buffer with the current key.
 	void RC4Crypt(const uint8 *pachIn, uint8 *pachOut, uint32 nLen);
 
 	// Returns a uint8* buffer with a copy of the internal data, and clears the internal one.
-	uint8* Detach();
+	uint8 *Detach();
 
 	// Also clears the encryption flag
 	void ResetData();
@@ -83,7 +80,7 @@ private:
 	bool m_hasKey;
 	RC4_Key_Struct m_key;
 
-	void RC4CreateKey(const uint8* pachKeyData, uint32 nLen, bool bSkipDiscard);
+	void RC4CreateKey(const uint8 *pachKeyData, uint32 nLen, bool bSkipDiscard);
 };
 
-#endif // __RC4ENCRYPT_H__
+#endif // RC4ENCRYPT_H

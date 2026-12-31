@@ -1,0 +1,855 @@
+//
+// This file is part of the aMule Project.
+//
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
+//
+// Any parts of this program derived from the xMule, lMule or eMule project,
+// or contributed by third-party developers are copyrighted by their
+// respective authors.
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
+//
+
+#include <muleunit/test.h>
+
+#include <StreamTransport.h>
+#include <UtpSocketTransport.h>
+#include <UtpStream.h>
+#include <UtpLibraryAdapter.h>
+#include "UtpDialPolicy.h"
+#include <libs/common/Format.h>
+
+#include <libutp/utp.h>
+
+#include <algorithm>
+#include <deque>
+#include <memory>
+#include <vector>
+
+using namespace muleunit;
+
+DECLARE_SIMPLE(UtpLibraryAdapter)
+
+namespace
+{
+constexpr uint32_t kPeerIp = 0x0100007F; // 127.0.0.1 in aMule's low-byte-first form
+constexpr uint16_t kPeerPort = 4672;
+
+// A deterministic loopback through real libutp; datagrams are handed over by hand.
+struct SLoopback
+{
+	std::unique_ptr<IUtpLibrary> server;
+	utp_context *client = nullptr;
+	utp_socket *clientSocket = nullptr;
+	std::deque<std::vector<uint8_t>> toServer, toClient;
+	std::vector<uint8_t> clientRead;
+	bool clientConnected = false;
+	bool sawChangedPortDatagram = false;
+	bool sawRemapCandidate = false;
+	uint16_t clientSourcePort = kPeerPort;
+	uint64_t nowMs = 100;
+};
+
+SLoopback *g_loop = nullptr;
+
+//! Everything the server sends goes to the client.
+class CServerSink : public IUtpDatagramSink
+{
+public:
+	void SendUtpDatagram(const uint8_t *payload,
+		size_t length,
+		uint32_t ip,
+		uint16_t port,
+		bool encrypt,
+		const uint8_t *userHash) override
+	{
+		lastIp = ip;
+		lastPort = port;
+		lastEncrypt = encrypt;
+		lastUserHash.clear();
+		if (userHash != nullptr) {
+			lastUserHash.assign(userHash, userHash + 16);
+		}
+		++datagrams;
+		if (!dropOldPort || port == g_loop->clientSourcePort) {
+			g_loop->toClient.emplace_back(payload, payload + length);
+		} else {
+			++droppedOldPortDatagrams;
+		}
+	}
+	uint32_t lastIp = 0;
+	uint16_t lastPort = 0;
+	bool dropOldPort = false;
+	bool lastEncrypt = false;
+	std::vector<uint8_t> lastUserHash;
+	unsigned droppedOldPortDatagrams = 0;
+	unsigned datagrams = 0;
+};
+
+//! Admission, reduced to the decision each test varies.
+class CFakeAcceptor : public IUtpStreamAcceptor
+{
+public:
+	SUtpIncomingSynDecision DecideIncomingSyn(
+		uint32_t, uint16_t, const SUtpSynCandidateInfo &candidate) override
+	{
+		++synDecisions;
+		lastCandidate = candidate;
+		SUtpIncomingSynDecision decision = synDecision;
+		if (decision.disposition == EUtpIncomingSynDisposition::AcceptKeepIncoming &&
+			decision.candidateToken == 0) {
+			decision.candidateToken = candidate.clientToken;
+		}
+		return decision;
+	}
+
+	bool AcceptStream(std::unique_ptr<IStreamTransport> &transport,
+		uint32_t ip,
+		uint16_t port,
+		const SUtpIncomingSynDecision &decision) override
+	{
+		lastDecision = decision;
+		return AcceptStream(transport, ip, port);
+	}
+
+	bool AcceptStream(std::unique_ptr<IStreamTransport> &transport, uint32_t ip, uint16_t port) override
+	{
+		++offers;
+		lastIp = ip;
+		lastPort = port;
+		if (!admit) {
+			return false;
+		}
+		accepted = std::move(transport);
+		return true;
+	}
+
+	bool admit = true;
+	int offers = 0;
+	int synDecisions = 0;
+	uint32_t lastIp = 0;
+	uint16_t lastPort = 0;
+	SUtpSynCandidateInfo lastCandidate;
+	SUtpIncomingSynDecision synDecision;
+	SUtpIncomingSynDecision lastDecision;
+	std::unique_ptr<IStreamTransport> accepted;
+};
+
+uint64 ClientSendTo(utp_callback_arguments *args)
+{
+	g_loop->toServer.emplace_back(args->buf, args->buf + args->len);
+	return 0;
+}
+
+uint64 ClientOnAccept(utp_callback_arguments *args)
+{
+	g_loop->clientSocket = args->socket;
+	return 0;
+}
+
+uint64 ClientOnState(utp_callback_arguments *args)
+{
+	if (args->state == UTP_STATE_CONNECT || args->state == UTP_STATE_WRITABLE) {
+		g_loop->clientConnected = true;
+	}
+	return 0;
+}
+
+uint64 ClientOnRead(utp_callback_arguments *args)
+{
+	g_loop->clientRead.insert(g_loop->clientRead.end(), args->buf, args->buf + args->len);
+	utp_read_drained(args->socket);
+	return 0;
+}
+
+sockaddr_in Address(uint32_t ip, uint16_t port)
+{
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(port);
+	auto *bytes = reinterpret_cast<uint8_t *>(&address.sin_addr.s_addr);
+	for (unsigned i = 0; i < 4; ++i) {
+		bytes[i] = static_cast<uint8_t>(ip >> (8 * i));
+	}
+	return address;
+}
+
+//! Hands datagrams across until both directions are idle.
+void Pump(SLoopback &loop, int rounds = 64, uint16_t remapClientPortAfterFirstServerPacket = 0)
+{
+	const sockaddr_in peer = Address(kPeerIp, kPeerPort);
+	bool remapped = false;
+	// Before the loop: the window update is deferred through schedule_ack(),
+	// and with both queues empty the loop never runs.
+	loop.server->IssueDeferredAcks();
+	utp_issue_deferred_acks(loop.client);
+	for (int i = 0; i < rounds && (!loop.toServer.empty() || !loop.toClient.empty()); ++i) {
+		while (!loop.toServer.empty()) {
+			const std::vector<uint8_t> datagram = loop.toServer.front();
+			loop.toServer.pop_front();
+			if (loop.clientSourcePort != kPeerPort) {
+				loop.sawChangedPortDatagram = true;
+				loop.sawRemapCandidate |= loop.server->HasExpectedPortRemapPeer(
+					kPeerIp, loop.clientSourcePort, loop.nowMs);
+			}
+			loop.server->ProcessDatagram(
+				datagram.data(), datagram.size(), kPeerIp, loop.clientSourcePort, loop.nowMs);
+		}
+		while (!loop.toClient.empty()) {
+			const std::vector<uint8_t> datagram = loop.toClient.front();
+			loop.toClient.pop_front();
+			utp_process_udp(loop.client,
+				datagram.data(),
+				datagram.size(),
+				reinterpret_cast<const sockaddr *>(&peer),
+				sizeof(peer));
+			if (remapClientPortAfterFirstServerPacket != 0 && !remapped) {
+				loop.clientSourcePort = remapClientPortAfterFirstServerPacket;
+				remapped = true;
+			}
+		}
+		loop.server->IssueDeferredAcks();
+		utp_issue_deferred_acks(loop.client);
+	}
+}
+
+void ConfigureClient(SLoopback &loop)
+{
+	loop.client = utp_init(2);
+	utp_set_callback(loop.client, UTP_SENDTO, ClientSendTo);
+	utp_set_callback(loop.client, UTP_ON_ACCEPT, ClientOnAccept);
+	utp_set_callback(loop.client, UTP_ON_STATE_CHANGE, ClientOnState);
+	utp_set_callback(loop.client, UTP_ON_READ, ClientOnRead);
+}
+
+void StartClient(SLoopback &loop)
+{
+	ConfigureClient(loop);
+	loop.clientSocket = utp_create_socket(loop.client);
+	const sockaddr_in peer = Address(kPeerIp, kPeerPort);
+	utp_connect(loop.clientSocket, reinterpret_cast<const sockaddr *>(&peer), sizeof(peer));
+}
+
+void StartClientAcceptor(SLoopback &loop)
+{
+	ConfigureClient(loop);
+}
+
+void Teardown(SLoopback &loop)
+{
+	if (loop.client != nullptr) {
+		utp_destroy(loop.client);
+		loop.client = nullptr;
+	}
+	loop.server.reset();
+	g_loop = nullptr;
+}
+} // namespace
+
+TEST(UtpLibraryAdapter, AnInboundSynReachesAdmissionWithItsPeer)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+
+	Pump(loop);
+
+	ASSERT_EQUALS(1, acceptor.offers);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	ASSERT_EQUALS(kPeerIp, acceptor.lastIp);
+	ASSERT_EQUALS(kPeerPort, acceptor.lastPort);
+	// Registered only on success, which is what lets the peer's later non-SYN
+	// frames through the ingress filter.
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, IncomingSynRejectsAfterTheAcceptorKeepsTheOutgoingAttempt)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	acceptor.synDecision.disposition = EUtpIncomingSynDisposition::RejectKeepOutgoing;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+
+	std::unique_ptr<IStreamTransport> outgoing;
+	const SUtpDialOptions options{ true, loop.nowMs };
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, false, nullptr, options, outgoing));
+	const std::vector<uint8_t> incomingSyn = loop.toServer.front();
+	loop.toServer.pop_front();
+	loop.server->ProcessDatagram(incomingSyn.data(), incomingSyn.size(), kPeerIp, kPeerPort, loop.nowMs);
+
+	ASSERT_EQUALS(1, acceptor.synDecisions);
+	ASSERT_TRUE(acceptor.lastCandidate.status == EUtpSynCandidateStatus::Unique);
+	ASSERT_EQUALS(kPeerIp, acceptor.lastCandidate.ip);
+	ASSERT_EQUALS(kPeerPort, acceptor.lastCandidate.port);
+	ASSERT_EQUALS(0, acceptor.offers);
+	ASSERT_TRUE(outgoing != nullptr);
+	ASSERT_FALSE(outgoing->IsConnected());
+	outgoing.reset();
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, IncomingSynWinnerFlowsThroughVerifiedHelloAttachmentSeam)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	acceptor.synDecision = { EUtpIncomingSynDisposition::AcceptKeepIncoming, 0 };
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+
+	std::unique_ptr<IStreamTransport> outgoing;
+	const SUtpDialOptions options{ true, loop.nowMs, 91 };
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, false, nullptr, options, outgoing));
+	const std::vector<uint8_t> incomingSyn = loop.toServer.front();
+	loop.toServer.pop_front();
+	loop.server->ProcessDatagram(incomingSyn.data(), incomingSyn.size(), kPeerIp, kPeerPort, loop.nowMs);
+
+	ASSERT_TRUE(acceptor.lastCandidate.status == EUtpSynCandidateStatus::Unique);
+	ASSERT_EQUALS((uint32_t)91, acceptor.lastCandidate.clientToken);
+	ASSERT_TRUE(acceptor.lastDecision.disposition == EUtpIncomingSynDisposition::AcceptKeepIncoming);
+	ASSERT_EQUALS((uint32_t)91, acceptor.lastDecision.candidateToken);
+	ASSERT_EQUALS(1, acceptor.offers);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+
+	// Model the application boundary after OP_HELLO identifies the intended existing client.
+	struct SPeerFixture
+	{
+		uint32_t ecid;
+		IStreamTransport *socket;
+		bool fileRequestLost = false;
+		int fileRequestsSent = 0;
+	};
+	SPeerFixture intended{ 91, outgoing.get() };
+	SPeerFixture temporary{ 0, acceptor.accepted.get() };
+	SUtpIncomingSynWinner winner;
+	winner.Select(acceptor.lastDecision.candidateToken);
+	const uint32_t helloPeerToken = intended.ecid;
+	const bool verifiedHelloMatch = winner.Consume(helloPeerToken) && helloPeerToken == intended.ecid;
+	ASSERT_TRUE(verifiedHelloMatch);
+	ASSERT_FALSE(winner.Consume(helloPeerToken));
+
+	const uint8_t localHash[16] = { 0 };
+	const uint8_t peerHash[16] = { 1 };
+	bool outgoingRetired = false;
+	const SUtpHelloAttachmentResult attachment = AttachUtpSocketAfterVerifiedHello(
+		verifiedHelloMatch,
+		false,
+		true,
+		localHash,
+		peerHash,
+		true,
+		[&]() { intended.fileRequestLost = true; },
+		[&]() {
+			intended.socket = nullptr;
+			outgoingRetired = true;
+		},
+		[&]() {
+			intended.socket = temporary.socket;
+			temporary.socket = nullptr;
+		});
+	ASSERT_FALSE(attachment.decision.keepFound);
+	ASSERT_TRUE(attachment.decision.socketSwap);
+	ASSERT_TRUE(attachment.socketAttached);
+	ASSERT_TRUE(outgoingRetired);
+	ASSERT_TRUE(intended.socket == acceptor.accepted.get());
+	ASSERT_TRUE(temporary.socket == nullptr);
+
+	ASSERT_TRUE(RetryFileRequestAfterUtpSocketSwap(
+		intended.fileRequestLost, true, [&]() { ++intended.fileRequestsSent; }));
+	ASSERT_EQUALS(1, intended.fileRequestsSent);
+	ASSERT_FALSE(intended.fileRequestLost);
+	ASSERT_FALSE(RetryFileRequestAfterUtpSocketSwap(
+		intended.fileRequestLost, true, [&]() { ++intended.fileRequestsSent; }));
+	ASSERT_EQUALS(1, intended.fileRequestsSent);
+
+	acceptor.accepted.reset();
+	outgoing.reset();
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, LoopbackSinkDropsPacketsAddressedToOldPeerPort)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	loop.clientSourcePort = kPeerPort + kUtpPortRemapWindow;
+	CServerSink sink;
+	sink.dropOldPort = true;
+	const uint8_t payload = 0x5A;
+	sink.SendUtpDatagram(&payload, 1, kPeerIp, kPeerPort, false, nullptr);
+	ASSERT_EQUALS(1, (int)sink.droppedOldPortDatagrams);
+	ASSERT_TRUE(loop.toClient.empty());
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, OutboundDialSendsItsSynToTheRequestedEndpoint)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+
+	std::unique_ptr<IStreamTransport> transport;
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, false, nullptr, transport));
+	ASSERT_EQUALS(kPeerIp, sink.lastIp);
+	ASSERT_EQUALS((int)kPeerPort, (int)sink.lastPort);
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, OutboundEncryptedSynRetainsItsSocketCryptParameters)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	const uint8_t userHash[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+	std::unique_ptr<IStreamTransport> transport;
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, true, userHash, transport));
+	ASSERT_TRUE(sink.lastEncrypt);
+	ASSERT_EQUALS(16, (int)sink.lastUserHash.size());
+	for (unsigned i = 0; i < sink.lastUserHash.size(); ++i) {
+		ASSERT_EQUALS((int)userHash[i], (int)sink.lastUserHash[i]);
+	}
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, OutboundHandshakeRemapsOneExpectedPeerToItsObservedPort)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	StartClientAcceptor(loop);
+
+	std::unique_ptr<IStreamTransport> transport;
+	const SUtpDialOptions options{ true, loop.nowMs };
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, false, nullptr, options, transport));
+	Pump(loop, 64, kPeerPort + kUtpPortRemapWindow);
+
+	ASSERT_TRUE(transport != nullptr);
+	ASSERT_TRUE(transport->IsConnected());
+	ASSERT_TRUE(loop.sawRemapCandidate);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort + kUtpPortRemapWindow));
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	ASSERT_EQUALS((int)(kPeerPort + kUtpPortRemapWindow), (int)transport->GetPeerPort());
+
+	const uint8_t payload = 0xA5;
+	sink.dropOldPort = true;
+	ASSERT_EQUALS(1, (int)transport->Write(&payload, 1));
+	transport->Flush();
+	Pump(loop);
+	ASSERT_EQUALS(0, (int)sink.droppedOldPortDatagrams);
+	ASSERT_TRUE(!loop.clientRead.empty());
+	ASSERT_EQUALS((int)payload, (int)loop.clientRead.back());
+
+	utp_iovec vector{ const_cast<uint8_t *>(&payload), 1 };
+	ASSERT_EQUALS(1, (int)utp_writev(loop.clientSocket, &vector, 1));
+	std::vector<uint8_t> received(1024);
+	uint32_t receivedBytes = 0;
+	for (int round = 0; round < 64 && receivedBytes == 0; ++round) {
+		Pump(loop);
+		receivedBytes = transport->Read(received.data(), static_cast<uint32_t>(received.size()));
+	}
+	ASSERT_EQUALS(1, (int)receivedBytes);
+	ASSERT_EQUALS((int)payload, (int)received[0]);
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, InboundStreamNeverBecomesPortRemapEligible)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	ASSERT_TRUE(loop.clientConnected);
+	uint8_t payload = 0x5A;
+	utp_iovec vector{ &payload, 1 };
+	ASSERT_EQUALS(1, (int)utp_writev(loop.clientSocket, &vector, 1));
+	loop.clientSourcePort = kPeerPort + kUtpPortRemapWindow;
+	Pump(loop);
+
+	ASSERT_TRUE(loop.sawChangedPortDatagram);
+	ASSERT_FALSE(loop.sawRemapCandidate);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort + kUtpPortRemapWindow));
+	ASSERT_EQUALS((int)kPeerPort, (int)acceptor.accepted->GetPeerPort());
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, DialCompletesThroughTheRealLoopbackAcceptor)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	StartClientAcceptor(loop);
+
+	std::unique_ptr<IStreamTransport> transport;
+	ASSERT_TRUE(loop.server->Dial(kPeerIp, kPeerPort, false, nullptr, transport));
+	ASSERT_TRUE(transport != nullptr);
+	Pump(loop);
+	ASSERT_TRUE(transport->IsConnected());
+	ASSERT_TRUE(loop.clientSocket != nullptr);
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, WithNoAcceptorInstalledEveryInboundSynIsRefused)
+{
+	// The state before an acceptor existed, and after one is detached.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	StartClient(loop);
+
+	Pump(loop);
+
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, ARefusedStreamIsNeverRegistered)
+{
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	acceptor.admit = false;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+
+	Pump(loop);
+
+	ASSERT_EQUALS(1, acceptor.offers);
+	ASSERT_TRUE(acceptor.accepted == nullptr);
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, BytesCrossTheStreamInOrder)
+{
+	// The point of the series: an accepted stream carries bytes.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+
+	std::vector<uint8_t> payload(4096);
+	for (size_t i = 0; i < payload.size(); ++i) {
+		payload[i] = static_cast<uint8_t>(i & 0xFF);
+	}
+	// utp_writev takes only what the window allows; ignoring the return would
+	// "prove" the stream carries one packet.
+	std::vector<uint8_t> received(payload.size());
+	size_t offered = 0;
+	uint32_t total = 0;
+	for (int round = 0; round < 512 && (offered < payload.size() || total < payload.size()); ++round) {
+		if (offered < payload.size()) {
+			utp_iovec vector{ payload.data() + offered, payload.size() - offered };
+			const ssize_t accepted = utp_writev(loop.clientSocket, &vector, 1);
+			if (accepted > 0) {
+				offered += static_cast<size_t>(accepted);
+			}
+		}
+		Pump(loop);
+		while (total < payload.size()) {
+			const uint32_t taken = acceptor.accepted->Read(
+				received.data() + total, static_cast<uint32_t>(payload.size() - total));
+			if (taken == 0) {
+				break;
+			}
+			total += taken;
+		}
+	}
+	ASSERT_EQUALS((unsigned)payload.size(), (unsigned)total);
+	for (size_t i = 0; i < payload.size(); ++i) {
+		CFormat format("byte %u differs");
+		ASSERT_EQUALS_M((int)payload[i], (int)received[i], format % unsigned(i));
+	}
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, DeliveryStopsAtTheConfiguredBoundAndResumesOnTheCrossing)
+{
+	// The window is opt_rcvbuf minus reported occupancy, so a reader that stops
+	// stops the peer. Resuming needs the crossing, not an empty buffer.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+
+	const size_t bound = CUtpStream::kDefaultReadBound;
+	std::vector<uint8_t> payload(bound * 2);
+	for (size_t i = 0; i < payload.size(); ++i) {
+		payload[i] = static_cast<uint8_t>((i * 7) & 0xFF);
+	}
+
+	// Offer everything without reading a byte. Delivery must stall at the
+	// bound: more than that in flight would mean the 64 KiB never took effect.
+	size_t offered = 0;
+	for (int round = 0; round < 64 && offered < payload.size(); ++round) {
+		utp_iovec vector{ payload.data() + offered, payload.size() - offered };
+		const ssize_t accepted = utp_writev(loop.clientSocket, &vector, 1);
+		if (accepted > 0) {
+			offered += static_cast<size_t>(accepted);
+		}
+		Pump(loop);
+	}
+	// Occupancy is this type's business, not every transport's.
+	auto *utp = static_cast<CUtpSocketTransport *>(acceptor.accepted.get());
+	const size_t buffered = utp->ReadBufferSize();
+	// Short of the bound: libutp stops once the window cannot hold a packet.
+	// Without UTP_RCVBUF the 1 MiB default would govern and all of it would be
+	// here.
+	CFormat stalled("buffered %u, bound %u, payload %u");
+	const wxString detail = stalled % unsigned(buffered) % unsigned(bound) % unsigned(payload.size());
+	ASSERT_TRUE_M(buffered < payload.size(), detail);
+	ASSERT_TRUE_M(buffered + 2048 >= bound, detail);
+
+	// Read just past the bound, leaving the buffer full but below it. An
+	// empty-buffer rule would signal nothing here and the peer would stall.
+	// Enough to reopen the window without emptying the buffer.
+	const size_t toRead = CUtpStream::kWindowSlackBytes * 2;
+	std::vector<uint8_t> received(payload.size());
+	size_t total = 0;
+	while (total < toRead) {
+		const uint32_t taken = acceptor.accepted->Read(
+			received.data() + total, static_cast<uint32_t>(toRead - total));
+		if (taken == 0) {
+			break;
+		}
+		total += taken;
+	}
+	ASSERT_TRUE(utp->ReadBufferSize() != 0);
+
+	// The rest must now arrive.
+	for (int round = 0; round < 512 && (offered < payload.size() || total < payload.size()); ++round) {
+		if (offered < payload.size()) {
+			utp_iovec vector{ payload.data() + offered, payload.size() - offered };
+			const ssize_t accepted = utp_writev(loop.clientSocket, &vector, 1);
+			if (accepted > 0) {
+				offered += static_cast<size_t>(accepted);
+			}
+		}
+		Pump(loop);
+		// Read the way CEMSocket::OnReceive does: a six-byte header, then a
+		// bounded body, then return with the rest still queued. A reader that
+		// keeps pace this way never empties the buffer, which is precisely why
+		// an empty-buffer rule would never reopen the window and this transfer
+		// would stall short of the payload.
+		// One packet per round, like CEMSocket. Does NOT discriminate the
+		// crossing rule from an empty-buffer one: the reader outpaces the
+		// sender and the buffer empties. PacketReaderReopensWindowWithoutEmptying
+		// covers that.
+		for (int packet = 0; packet < 1 && total < payload.size(); ++packet) {
+			uint8_t header[6] = { 0 };
+			const uint32_t headerTaken = acceptor.accepted->Read(header, sizeof(header));
+			if (headerTaken == 0) {
+				break;
+			}
+			std::copy(header, header + headerTaken, received.begin() + total);
+			total += headerTaken;
+			const size_t body = std::min<size_t>(1024, payload.size() - total);
+			if (body == 0) {
+				break;
+			}
+			total +=
+				acceptor.accepted->Read(received.data() + total, static_cast<uint32_t>(body));
+		}
+	}
+	CFormat progress("offered=%u total=%u buffered=%u drained-edges=%u");
+	const wxString diag = progress % unsigned(offered) % unsigned(total) %
+			      unsigned(utp->ReadBufferSize()) % unsigned(sink.datagrams);
+	ASSERT_EQUALS_M((unsigned)payload.size(), (unsigned)total, diag);
+	for (size_t i = 0; i < payload.size(); ++i) {
+		CFormat format("byte %u differs after the window reopened");
+		ASSERT_EQUALS_M((int)payload[i], (int)received[i], format % unsigned(i));
+	}
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, DestroyingTheContextEndsTheStreamsItOwned)
+{
+	// utp_destroy() destroys the sockets it owns; ~UTPSocket emits DESTROYING,
+	// which is what makes each transport drop its handle.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	// Live before the teardown, or what follows proves nothing.
+	ASSERT_TRUE(acceptor.accepted->IsOk());
+
+	loop.server->Destroy();
+
+	// The discriminating assertion: without DESTROYING the handle stays set,
+	// pointing into a destroyed context.
+	auto *utp = static_cast<CUtpSocketTransport *>(acceptor.accepted.get());
+	ASSERT_TRUE(utp->SocketHandle() == nullptr);
+	ASSERT_FALSE(acceptor.accepted->IsOk());
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	// The order a real teardown produces; both must be harmless.
+	loop.server->Destroy();
+	acceptor.accepted->Close();
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, AClosingStreamKeepsItsEndpointUntilTheSocketDies)
+{
+	// utp_close() only starts the socket dying: the peer still has to
+	// acknowledge our FIN, and the ingress gate drops anything from an endpoint
+	// it does not know. Deregistering at close therefore hid that acknowledgement
+	// from libutp, which retransmitted the FIN until it gave up. The endpoint is
+	// dropped when the socket is destroyed, which is what the registry is for.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+
+	acceptor.accepted->Close();
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	// The peer's answer to the FIN still reaches libutp rather than the gate.
+	Pump(loop);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+
+	loop.server->Destroy();
+	ASSERT_FALSE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, AClosedStreamStaysObfuscatedUntilTheSocketDies)
+{
+	// CloseSocket() drops the transport, but libutp still sends on the socket:
+	// here the ACK of data the peer sent before it saw our FIN.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	const uint8_t userHash[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4 };
+	static_cast<CUtpSocketTransport *>(acceptor.accepted.get())->SetCryptParameters(true, userHash);
+	// Takes the accepted socket out of SYN_RECV, where utp_close() sends no FIN.
+	const uint8_t payload = 0xA5;
+	utp_iovec vector{ const_cast<uint8_t *>(&payload), 1 };
+	ASSERT_EQUALS(1, (int)utp_writev(loop.clientSocket, &vector, 1));
+	Pump(loop);
+
+	acceptor.accepted->Close();
+	const unsigned afterFin = sink.datagrams;
+	ASSERT_TRUE(sink.lastEncrypt);
+	ASSERT_EQUALS(1, (int)utp_writev(loop.clientSocket, &vector, 1));
+	sink.lastEncrypt = false;
+	Pump(loop);
+	Pump(loop);
+	ASSERT_TRUE(sink.datagrams > afterFin);
+	ASSERT_TRUE(sink.lastEncrypt);
+	ASSERT_EQUALS(16, (int)sink.lastUserHash.size());
+	for (unsigned i = 0; i < sink.lastUserHash.size(); ++i) {
+		ASSERT_EQUALS((int)userHash[i], (int)sink.lastUserHash[i]);
+	}
+	Teardown(loop);
+}
+
+TEST(UtpLibraryAdapter, ARefusedSecondStreamMustNotDeregisterTheLivePeer)
+{
+	// A peer uses one client UDP port, so a second stream shares its endpoint
+	// with the first. CloseSocket() removes for every socket that has a
+	// transport, refused ones included, so registering only the admitted ones
+	// would have the refusal decrement the live stream's count and drop it off
+	// the gate its own frames pass through -- for about fifteen seconds, until
+	// the peer times out. TooManySockets is refused exactly when streams are
+	// live, so this is the busy case.
+	SLoopback loop;
+	g_loop = &loop;
+	CServerSink sink;
+	CFakeAcceptor acceptor;
+	loop.server = CreateUtpLibrary();
+	ASSERT_TRUE(loop.server->Create(sink));
+	loop.server->SetAcceptor(&acceptor);
+	StartClient(loop);
+	Pump(loop);
+	ASSERT_TRUE(acceptor.accepted != nullptr);
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+
+	acceptor.admit = false;
+	utp_socket *second = utp_create_socket(loop.client);
+	const sockaddr_in peer = Address(kPeerIp, kPeerPort);
+	utp_connect(second, reinterpret_cast<const sockaddr *>(&peer), sizeof(peer));
+	Pump(loop);
+	Pump(loop);
+
+	ASSERT_TRUE(loop.server->HasRegisteredPeer(kPeerIp, kPeerPort));
+	Teardown(loop);
+}
+
+// File_checked_for_headers

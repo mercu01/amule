@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,21 +26,31 @@
 #ifndef UPDOWNCLIENT_H
 #define UPDOWNCLIENT_H
 
-#include "Constants.h"		// Needed for ESourceFrom
-#include "GetTickCount.h"	// Needed for GetTickCount
+#include <atomic>
+#include "DisplayRateCounter.h"
+
+#include "Constants.h"    // Needed for ESourceFrom
+#include "GetTickCount.h" // Needed for GetTickCount64
 #include "MD4Hash.h"
+#include "ChatSessionStore.h"
 #include <common/StringFunctions.h>
 #include <common/Macros.h>
 #include "NetworkFunctions.h"
+#include "NetworkAddress.h"
 #include "OtherStructs.h"
-#include "ClientCredits.h"	// Needed for EIdentState
-#include <ec/cpp/ECID.h>	// Needed for CECID
-#include "BitVector.h"		// Needed for BitVector
-#include "ClientRef.h"		// Needed for debug defines
+#include "ClientCredits.h"    // Needed for EIdentState
+#include <ec/cpp/ECID.h>      // Needed for CECID
+#include "BitVector.h"        // Needed for BitVector
+#include "ClientRef.h"        // Needed for debug defines
+#include "PeerCapabilities.h" // Needed for CPeerCapabilities
+#include "ProtocolPeerIdentity.h"
+#include "KadBuddyLiveness.h"
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+#include "LugdunumNatTraversal.h"
+#endif
 
 #include <map>
-#include <wx/thread.h>		// Needed for wxMutex
-
+#include <wx/thread.h> // Needed for wxMutex
 
 class CPartFile;
 class CClientTCPSocket;
@@ -49,10 +59,12 @@ class CFriend;
 class CKnownFile;
 class CMemFile;
 class CAICHHash;
+enum class EContactRoute;
+struct SContactFacts;
 
-
-enum EChatCaptchaState {
-	CA_NONE				= 0,
+enum EChatCaptchaState
+{
+	CA_NONE = 0,
 	CA_CHALLENGESENT,
 	CA_CAPTCHASOLVED,
 	CA_ACCEPTING,
@@ -60,21 +72,24 @@ enum EChatCaptchaState {
 	CA_SOLUTIONSENT
 };
 
-enum ESecureIdentState {
-	IS_UNAVAILABLE		= 0,
-	IS_ALLREQUESTSSEND	= 0,
-	IS_SIGNATURENEEDED	= 1,
-	IS_KEYANDSIGNEEDED	= 2
+enum ESecureIdentState
+{
+	IS_UNAVAILABLE = 0,
+	IS_ALLREQUESTSSEND = 0,
+	IS_SIGNATURENEEDED = 1,
+	IS_KEYANDSIGNEEDED = 2
 };
 
-enum EInfoPacketState {
-	IP_NONE			= 0,
-	IP_EDONKEYPROTPACK	= 1,
-	IP_EMULEPROTPACK	= 2,
-	IP_BOTH			= 3
+enum EInfoPacketState
+{
+	IP_NONE = 0,
+	IP_EDONKEYPROTPACK = 1,
+	IP_EMULEPROTPACK = 2,
+	IP_BOTH = 3
 };
 
-enum EKadState {
+enum EKadState
+{
 	KS_NONE,
 	KS_QUEUED_FWCHECK,
 	KS_CONNECTING_FWCHECK,
@@ -86,6 +101,16 @@ enum EKadState {
 	KS_QUEUED_FWCHECK_UDP,
 	KS_FWCHECK_UDP,
 	KS_CONNECTING_FWCHECK_UDP
+};
+
+// Lifecycle of a "View Files" (browse peer shared files) request. The values are a wire contract,
+// sent verbatim in EC_TAG_SEARCH_BROWSE_STATUS so a remote GUI can render the browse tab's marker.
+enum EBrowseStatus
+{
+	BROWSE_NONE = 0,    // no browse in flight for this client
+	BROWSE_IN_PROGRESS, // request sent / results still arriving
+	BROWSE_FINISHED,    // peer finished sending its shared-file list
+	BROWSE_FAILED       // denied, connect failed, or disconnected mid-list
 };
 
 //! Used to keep track of the state of the client
@@ -102,772 +127,1058 @@ enum ClientState
 // This is fixed on ed2k v1, but can be any number on ED2Kv2
 #define STANDARD_BLOCKS_REQUEST 3
 
+/**
+ * What TryToConnect did about the peer it was asked to reach.
+ *
+ * It used to answer with a bool that meant three different things -- and the one the browse code
+ * needed, "did you actually try?", was not among them, so that code inferred it from side effects
+ * instead. The inference was wrong twice, both times because an exit was added or moved without
+ * anything forcing a decision about what it meant (amule-org/amule#1071). Naming the outcomes turns
+ * that from a silent default into a choice somebody has to make.
+ */
+enum class EContactResult
+{
+	//! A connection attempt or a callback request is under way.
+	Contacting,
+	//! Nothing was sent: this peer cannot be reached the way things stand.
+	//! The client is still valid.
+	Declined,
+	//! Connect() declined to start, because the socket was already live. Kept distinct only to
+	//! preserve the historical bool, which callers have always been told is "false" here.
+	ConnectNotStarted,
+	//! The client was destroyed on the way out. Touching it is undefined.
+	ClientDeleted
+};
+
 class CUpDownClient : public CECID
 {
 	friend class CClientList;
 	friend class CClientRef;
+
 private:
-	/**
-	 * Please note that only the ClientList is allowed to delete the clients.
-	 * To schedule a client for deletion, call the CClientList::AddToDeleteQueue
-	 * function, which will safely remove dead clients once every second.
-	 */
+	/// Only the ClientList may delete clients. To schedule one, call
+	/// CClientList::AddToDeleteQueue, which safely removes dead clients once a second.
 	~CUpDownClient();
 
-	/**
-	 * Reference count which is increased whenever client is linked to a clientref.
-	 * Clients are to be stored only by ClientRefs, CUpDownClient * are for temporary
-	 * use only.
-	 * Linking is done only by CClientRef which is friend, so methods are private.
-	 */
+	/// Reference count, increased whenever the client is linked to a CClientRef. Clients are
+	/// stored only by ClientRefs; a CUpDownClient * is for temporary use. Linking is done only
+	/// by CClientRef, which is a friend, so the methods are private.
 	uint16 m_linked;
 #ifdef DEBUG_ZOMBIE_CLIENTS
-	bool	m_linkedDebug;
+	bool m_linkedDebug;
 	std::multiset<wxString> m_linkedFrom;
-	void	Link(const wxString& from)		{ m_linked++; m_linkedFrom.insert(from); }
-	void	Unlink(const wxString& from);
-	wxString GetLinkedFrom() {
+	void Link(const wxString &from)
+	{
+		m_linked++;
+		m_linkedFrom.insert(from);
+	}
+	void Unlink(const wxString &from);
+	wxString GetLinkedFrom()
+	{
 		wxString ret;
-		for (std::multiset<wxString>::iterator it = m_linkedFrom.begin(); it != m_linkedFrom.end(); ++it) {
+		for (std::multiset<wxString>::iterator it = m_linkedFrom.begin(); it != m_linkedFrom.end();
+			++it) {
 			ret += *it + ", ";
 		}
 		return ret;
 	}
 #else
-	void	Link()		{ m_linked++; }
-	void	Unlink();
+	void Link() { m_linked++; }
+	void Unlink();
 #endif
 
 public:
-	//base
-	CUpDownClient(CClientTCPSocket* sender = 0);
-	CUpDownClient(uint16 in_port, uint32 in_userid, uint32 in_serverup, uint16 in_serverport,CPartFile* in_reqfile, bool ed2kID, bool checkfriend);
+	CUpDownClient(CClientTCPSocket *sender = 0);
+	CUpDownClient(uint16 in_port,
+		uint32 in_userid,
+		uint32 in_serverup,
+		uint16 in_serverport,
+		CPartFile *in_reqfile,
+		bool ed2kID,
+		bool checkfriend);
 
+	/// Call when the client object is to be deleted: closes its socket and removes it from the
+	/// lists that can own it. The object is really deleted only once the last reference is
+	/// unlinked.
+	void Safe_Delete();
+
+	/// True once Safe_Delete has queued the client for deletion.
+	bool HasBeenDeleted() { return m_clientState == CS_DYING; }
+
+	ClientState GetClientState() { return m_clientState; }
+
+	bool Disconnected(const wxString &strReason, bool bFromSocket = false);
+	/// Try to reach this peer, and say which of the three things happened. Prefer this over the
+	/// bool overload when the answer matters: "I decided not to" and "I am on my way" are
+	/// different facts, and only this spelling carries them.
+	EContactResult TryToContact(bool bIgnoreMaxCon = false);
+	/// As TryToContact, reduced to the historical answer: false means the client was deleted
+	/// (or Connect() declined to start) and must not be touched again.
+	bool TryToConnect(bool bIgnoreMaxCon = false);
+	//! Called when an in-flight QUIC dial fails; resumes the normal policy without another QUIC probe.
+	void QuicDialFailed();
+	bool Connect();
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+	//! Sends a reciprocal request for a callback-provided peer ID after its dial fails.
+	void TrySendLugdunumNatCallbackRequest(uint32 targetId) const;
+#endif
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
+	//! Dials uTP for a temporary client at the server-announced endpoint. Do not mutate any
+	//! download source: OP_HELLO establishes identity before the client list attaches it.
+	bool TryServerVouchedLowIdUtpDial();
+#endif
+	void ConnectionEstablished();
+#ifdef AMULE_UTP_TRANSPORT
+	//! The uTP tie-break kept a different stream than the one that carried our file request;
+	//! ConnectionEstablished() asks again on the kept one.
+	void NoteFileRequestLostToSocketSwap() { m_fileRequestLostToSocketSwap = true; }
+#endif
+	const wxString &GetUserName() const { return m_Username; }
+	// Only use this when you know the real IP or when your clearing it.
+	void SetIP(uint32 val);
+	void SetUserAddress(const CNetworkAddress &address);
+	const CNetworkAddress &GetUserAddress() const { return m_userAddress; }
+	CProtocolPeerIdentity GetProtocolPeerIdentity() const;
+	uint32 GetIP() const { return m_userAddress.ToIPv4NetworkOrderOrZero(); }
+	bool HasLowID() const { return IsLowID(m_nUserIDHybrid); }
 	/**
-	 * This function is to be called when the client object is to be deleted.
-	 * It'll close the socket of the client and remove it from various lists
-	 * that can own it.
+	 * The peer's address as text.
 	 *
-	 * The client will really be deleted only after thelast reference to it
-	 * is unlinked;
+	 * m_FullUserIP is the IPv4 form and is zero for a peer that has none, so rendering it
+	 * unconditionally printed "0.0.0.0" for every such peer -- in the client list, in the logs
+	 * and over EC, where they were then indistinguishable from each other. The address itself
+	 * is what the reader wants; the numeric form stays IPv4-only, and GetFullIPNumeric() is
+	 * still the accessor for callers that need it.
 	 */
-	void		Safe_Delete();
+	wxString GetFullIP() const
+	{
+		return m_FullUserIP != 0 || m_userAddress.IsAbsent() ? Uint32toStringIP(m_FullUserIP)
+								     : m_userAddress.ToWxString();
+	}
+	// The numeric form of GetFullIP(), for callers that do not need the string. Named to be
+	// hard to confuse with it: the GeoIP resolver overloads on the argument type, so passing
+	// the string variant compiles and silently takes the uncached path.
+	uint32 GetFullIPNumeric() const { return m_FullUserIP; }
+	// Country ISO code accessors (#439). Unconditional, so the shared drawing code compiles
+	// regardless of the resolver gate. Monolithic amule resolves locally; the remote GUI gets
+	// these over EC.
+	const wxString &GetCountryCode() const { return m_countryCode; }
+	bool IsCountryFromCore() const { return m_countryFromCore; }
+	void SetCountryCode(const wxString &code)
+	{
+		m_countryCode = code;
+		m_countryFromCore = true;
+	}
+	uint32 GetConnectIP() const { return m_connectAddress.ToIPv4NetworkOrderOrZero(); }
+	const CNetworkAddress &GetConnectAddress() const { return m_connectAddress; }
+	//! The current TCP target, which may promote a validated peer IPv6 without changing its identity.
+	CNetworkAddress GetDialAddress() const;
+	//! Whether the peer has an IPv4 form, from the best address known so far.
+	bool HasPeerIPv4() const;
+	uint32 GetUserIDHybrid() const { return m_nUserIDHybrid; }
+	void SetUserIDHybrid(uint32 val);
+	uint16_t GetUserPort() const { return m_nUserPort; }
+	void SetUserPort(uint16_t port) { m_nUserPort = port; }
+	uint64 GetTransferredDown() const { return m_nTransferredDown; }
+	uint32 GetServerIP() const { return m_dwServerIP; }
+	void SetServerIP(uint32 nIP) { m_dwServerIP = nIP; }
+	uint16 GetServerPort() const { return m_nServerPort; }
+	void SetServerPort(uint16 nPort) { m_nServerPort = nPort; }
+	const CMD4Hash &GetUserHash() const { return m_UserHash; }
+	void SetUserHash(const CMD4Hash &userhash);
+	void ValidateHash() { m_HasValidHash = !m_UserHash.IsEmpty(); }
+	bool HasValidHash() const { return m_HasValidHash; }
+	CChatPeer GetChatPeer() const { return m_chatPeer.IsEmpty() ? CChatPeer(GetUserHash()) : m_chatPeer; }
+	void BindChatPeer(const CChatPeer &peer) { m_chatPeer = peer; }
 
-	/**
-	 * Specifies if the client has been queued for deletion.
-	 *
-	 * @return True if Safe_Delete has been called, false otherwise.
-	 */
-	bool		HasBeenDeleted()		{ return m_clientState == CS_DYING; }
+private:
+	//! Claims a provisional session waiting at this peer's route, once it is identified.
+	void AdoptProvisionalChatSession();
+	CChatPeer m_chatPeer;
 
-	ClientState	GetClientState()		{ return m_clientState; }
+public:
+	uint32 GetVersion() const { return m_nClientVersion; }
+	uint8 GetMuleVersion() const { return m_byEmuleVersion; }
+	bool ExtProtocolAvailable() const { return m_bEmuleProtocol; }
+	bool IsEmuleClient() const { return (m_byEmuleVersion > 0); }
+	bool IsBanned() const;
+	const wxString &GetClientFilename() const { return m_clientFilename; }
+	uint16 GetUDPPort() const { return m_nUDPPort; }
+	void SetUDPPort(uint16 nPort) { m_nUDPPort = nPort; }
+	uint8 GetUDPVersion() const { return m_byUDPVer; }
+	uint8 GetExtendedRequestsVersion() const { return m_byExtendedRequestsVer; }
+	bool IsFriend() const { return m_Friend != NULL; }
+	bool IsML() const { return m_bIsML; }
+	bool IsHybrid() const { return m_bIsHybrid; }
+	uint32 GetCompatibleClient() const { return m_byCompatibleClient; }
 
-	bool		Disconnected(const wxString& strReason, bool bFromSocket = false);
-	bool		TryToConnect(bool bIgnoreMaxCon = false);
-	bool		Connect();
-	void		ConnectionEstablished();
-	const wxString&	GetUserName() const		{ return m_Username; }
-	//Only use this when you know the real IP or when your clearing it.
-	void		SetIP( uint32 val );
-	uint32		GetIP() const			{ return m_dwUserIP; }
-	bool		HasLowID() const		{ return IsLowID(m_nUserIDHybrid); }
-	wxString	GetFullIP() const		{ return Uint32toStringIP(m_FullUserIP); }
-	uint32		GetConnectIP() const		{ return m_nConnectIP; }
-	uint32		GetUserIDHybrid() const		{ return m_nUserIDHybrid; }
-	void		SetUserIDHybrid(uint32 val);
-	uint16_t	GetUserPort() const		{ return m_nUserPort; }
-	void		SetUserPort(uint16_t port)	{ m_nUserPort = port; }
-	uint64		GetTransferredDown() const	{ return m_nTransferredDown; }
-	uint32		GetServerIP() const		{ return m_dwServerIP; }
-	void		SetServerIP(uint32 nIP)		{ m_dwServerIP = nIP; }
-	uint16		GetServerPort()	const		{ return m_nServerPort; }
-	void		SetServerPort(uint16 nPort)	{ m_nServerPort = nPort; }
-	const CMD4Hash&	GetUserHash() const		{ return m_UserHash; }
-	void		SetUserHash(const CMD4Hash& userhash);
-	void		ValidateHash()			{ m_HasValidHash = !m_UserHash.IsEmpty(); }
-	bool		HasValidHash() const		{ return m_HasValidHash; }
-	uint32		GetVersion() const		{ return m_nClientVersion;}
-	uint8		GetMuleVersion() const		{ return m_byEmuleVersion;}
-	bool		ExtProtocolAvailable() const	{ return m_bEmuleProtocol;}
-	bool		IsEmuleClient()	const		{ return (m_byEmuleVersion > 0);}
-	bool		IsBanned() const;
-	const wxString&	GetClientFilename() const	{ return m_clientFilename; }
-	uint16		GetUDPPort() const		{ return m_nUDPPort; }
-	void		SetUDPPort(uint16 nPort)	{ m_nUDPPort = nPort; }
-	uint8		GetUDPVersion() const		{ return m_byUDPVer; }
-	uint8		GetExtendedRequestsVersion() const { return m_byExtendedRequestsVer; }
-	bool		IsFriend() const		{ return m_Friend != NULL; }
-	bool		IsML() const			{ return m_bIsML; }
-	bool		IsHybrid() const		{ return m_bIsHybrid; }
-	uint32		GetCompatibleClient() const	{ return m_byCompatibleClient; }
+	void ClearDownloadBlockRequests();
+	void RequestSharedFileList();
+	/// Put this browse's ask on the wire, if it is still waiting for one. Shared by the two
+	/// ways a browse reaches the peer: after a connect (ConnectionEstablished) and over an
+	/// already open socket (RequestSharedFileList). Carries the single-shot guard and re-bases
+	/// the browse's silence deadline onto the moment the ask went out, so neither caller can
+	/// get one without the other.
+	void SendSharedFilesRequest();
+	/// Re-check the standing reasons to refuse this peer -- obfuscation settings, IP filter,
+	/// ban list -- disconnecting it on a hit. Contacting means clean; ClientDeleted means
+	/// `this` is gone. Shared by TryToContact and the already-connected browse path: all three
+	/// checks are settings-derived, and every one of those settings can change while a
+	/// connection is open.
+	EContactResult CheckContactPreconditions();
+	//! The address the security checks below are made against.
+	CNetworkAddress ContactAddress() const;
+	//! Whether a socket whose stream died may be dialled again over TCP: every refusal
+	//! CheckContactPreconditions() makes, asked without acting on the answer.
+	bool IsRedialAllowed() const;
+	//! Whether this client is callable by dialling an IPv6 address -- its native one, or the one it
+	//! advertised -- unless that address already failed to answer a dial.
+	bool IsCallableIPv6Contact() const;
 
-	void		ClearDownloadBlockRequests();
-	void		RequestSharedFileList();
-	void		ProcessSharedFileList(const uint8_t* pachPacket, uint32 nSize, wxString& pszDirectory);
-	void		SendSharedDirectories();
-	void		SendSharedFilesOfDirectory(const wxString& strReqDir);
+private:
+	//! How this client is reached: Refuse exactly where CheckContactPreconditions() declines it.
+	EContactRoute ContactRoute() const;
+	SContactFacts ContactFactsFor(const CNetworkAddress &address) const;
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+	//! Sends OP_NAT_CALLBACKREQUEST for this LowID source when the Lugdunum preconditions hold.
+	//! Called from TryToContact's LowID->LowID decline, so at most once per source: a
+	//! DS_LOWTOLOWIP source is not asked again.
+	void TrySendLugdunumNatCallbackRequest() const;
+	//! Sends OP_LOWID_HOLEPUNCH_REQUEST (ed2k-server) for this LowID source when its
+	//! preconditions hold. Mutually exclusive with the Lugdunum callback per server.
+	//! Called from TryToContact's LowID->LowID decline. Returns whether the request went out;
+	//! a busy server slot is not a send.
+	bool TrySendLowIdHolePunchRequest();
+	bool m_lowIdHolePunchRequested = false;
+#endif
+#if defined(ENABLE_NATT_SERVER_COORDINATION) && defined(AMULE_UTP_TRANSPORT)
 
-	wxString	GetUploadFileInfo();
+public:
+	//! Asks again for a DS_LOWTOLOWIP source whose request was never sent because the server
+	//! slot was busy.
+	void RetryLowIdHolePunchRequest();
+	//! A temporary client dialled on a server-announced endpoint. It becomes a download
+	//! source only through the client list match of its hello answer.
+	void MarkLowIdHolePunchDial() { m_lowIdHolePunchDial = true; }
+	bool IsLowIdHolePunchDial() const { return m_lowIdHolePunchDial; }
+	bool TakeLowIdHolePunchDial()
+	{
+		const bool wasDial = m_lowIdHolePunchDial;
+		m_lowIdHolePunchDial = false;
+		return wasDial;
+	}
+	void MarkLugdunumCallbackDial(const LugdunumNatTraversal::CallbackFailureKey &failureKey)
+	{
+		m_lugdunumCallbackDial = true;
+		m_lugdunumCallbackFailureKey = failureKey;
+	}
+	bool IsLugdunumCallbackDial() const { return m_lugdunumCallbackDial; }
+	const LugdunumNatTraversal::CallbackFailureKey &GetLugdunumCallbackFailureKey() const
+	{
+		return m_lugdunumCallbackFailureKey;
+	}
+	void CompleteLugdunumCallbackDial()
+	{
+		m_lugdunumCallbackDial = false;
+		m_lugdunumCallbackFailureKey = {};
+	}
+	bool TakeLugdunumCallbackRequestOnFailure(
+		uint32 &requesterId, LugdunumNatTraversal::CallbackFailureKey &failureKey)
+	{
+		if (!m_lugdunumCallbackDial) {
+			return false;
+		}
+		failureKey = m_lugdunumCallbackFailureKey;
+		requesterId = failureKey.requesterId;
+		CompleteLugdunumCallbackDial();
+		return true;
+	}
 
-	void		SetUserName(const wxString& NewName) { m_Username = NewName; }
+private:
+	bool m_lowIdHolePunchDial = false;
+	bool m_lugdunumCallbackDial = false;
+	LugdunumNatTraversal::CallbackFailureKey m_lugdunumCallbackFailureKey{};
+#endif
 
-	uint8		GetClientSoft() const		{ return m_clientSoft; }
-	void		ReGetClientSoft();
-	bool		ProcessHelloAnswer(const uint8_t* pachPacket, uint32 nSize);
-	bool		ProcessHelloPacket(const uint8_t* pachPacket, uint32 nSize);
-	void		SendHelloAnswer();
-	bool		SendHelloPacket();
-	void		SendMuleInfoPacket(bool bAnswer, bool OSInfo = false);
-	bool		ProcessMuleInfoPacket(const uint8_t* pachPacket, uint32 nSize);
-	void		ProcessMuleCommentPacket(const uint8_t* pachPacket, uint32 nSize);
-	bool		Compare(const CUpDownClient* tocomp, bool bIgnoreUserhash = false) const;
-	void		SetLastSrcReqTime()		{ m_dwLastSourceRequest = ::GetTickCount(); }
-	void		SetLastSrcAnswerTime()		{ m_dwLastSourceAnswer = ::GetTickCount(); }
-	void		SetLastAskedForSources()	{ m_dwLastAskedForSources = ::GetTickCount(); }
-	uint32		GetLastSrcReqTime() const	{ return m_dwLastSourceRequest; }
-	uint32		GetLastSrcAnswerTime() const	{ return m_dwLastSourceAnswer; }
-	uint32		GetLastAskedForSources() const	{ return m_dwLastAskedForSources; }
-	bool		GetFriendSlot() const		{ return m_bFriendSlot; }
-	void		SetFriendSlot(bool bNV)		{ m_bFriendSlot = bNV; }
-	void		SetCommentDirty(bool bDirty = true)	{ m_bCommentDirty = bDirty; }
-	uint8		GetSourceExchange1Version() const	{ return m_bySourceExchange1Ver; }
-	bool		SupportsSourceExchange2() const		{ return m_fSupportsSourceEx2; }
+public:
+	void ProcessSharedFileList(const uint8_t *pachPacket, uint32 nSize, wxString &pszDirectory);
+	void SendSharedDirectories();
+	void SendSharedFilesOfDirectory(const wxString &strReqDir);
 
-	bool		SafeSendPacket(CPacket* packet);
+	wxString GetUploadFileInfo();
 
-	void		ProcessRequestPartsPacket(const uint8_t* pachPacket, uint32 nSize, bool largeblocks);
-	void		ProcessRequestPartsPacketv2(const CMemFile& data);
+	void SetUserName(const wxString &NewName) { m_Username = NewName; }
 
-	void		SendPublicKeyPacket();
-	void		SendSignaturePacket();
-	void		ProcessPublicKeyPacket(const uint8_t* pachPacket, uint32 nSize);
-	void		ProcessSignaturePacket(const uint8_t* pachPacket, uint32 nSize);
-	uint8		GetSecureIdentState();
+	uint8 GetClientSoft() const { return m_clientSoft; }
+	void ReGetClientSoft();
+	bool ProcessHelloAnswer(const uint8_t *pachPacket, uint32 nSize);
+	bool ProcessHelloPacket(const uint8_t *pachPacket, uint32 nSize);
+	void SendHelloAnswer();
+	bool SendHelloPacket();
+	void SendMuleInfoPacket(bool bAnswer, bool OSInfo = false);
+	bool ProcessMuleInfoPacket(const uint8_t *pachPacket, uint32 nSize);
+	void ProcessMuleCommentPacket(const uint8_t *pachPacket, uint32 nSize);
+	bool Compare(const CUpDownClient *tocomp, bool bIgnoreUserhash = false) const;
+	void SetLastSrcReqTime() { m_dwLastSourceRequest = ::GetTickCount64(); }
+	void SetLastSrcAnswerTime() { m_dwLastSourceAnswer = ::GetTickCount64(); }
+	void SetLastAskedForSources() { m_dwLastAskedForSources = ::GetTickCount64(); }
+	uint64 GetLastSrcReqTime() const { return m_dwLastSourceRequest; }
+	uint64 GetLastSrcAnswerTime() const { return m_dwLastSourceAnswer; }
+	uint64 GetLastAskedForSources() const { return m_dwLastAskedForSources; }
+	bool GetFriendSlot() const { return m_bFriendSlot; }
+	void SetFriendSlot(bool bNV) { m_bFriendSlot = bNV; }
+	void SetCommentDirty(bool bDirty = true) { m_bCommentDirty = bDirty; }
+	uint8 GetSourceExchange1Version() const { return m_bySourceExchange1Ver; }
+	bool SupportsSourceExchange2() const { return m_fSupportsSourceEx2; }
 
-	void		SendSecIdentStatePacket();
-	void		ProcessSecIdentStatePacket(const uint8_t* pachPacket, uint32 nSize);
+	bool SafeSendPacket(CPacket *packet);
 
-	uint8		GetInfoPacketsReceived() const	{ return m_byInfopacketsReceived; }
-	void		InfoPacketsReceived();
+	void ProcessRequestPartsPacket(const uint8_t *pachPacket, uint32 nSize, bool largeblocks);
 
-	//upload
-	uint8		GetUploadState() const		{ return m_nUploadState; }
-	void		SetUploadState(uint8 news);
-	uint64		GetTransferredUp() const	{ return m_nTransferredUp; }
-	uint64		GetSessionUp() const		{ return m_nTransferredUp - m_nCurSessionUp; }
-	void		ResetSessionUp();
-	uint32		GetUploadDatarate() const	{ return m_nUpDatarate; }
-	uint32		GetUploadDatarateStable() const	{ return m_nUpDatarateStable; }
-	uint32		GetUploadDatarateWarnings() const	{ return m_nUpDatarateWarnings; }
-	void		SetUploadDatarateWarnings(uint32 val)	{ m_nUpDatarateWarnings = val; }
-	uint32		GetUploadDatarateQuality() const	{ return m_nUpDatarateQuality; }
-	void		SetUploadDatarateQuality(uint32 val)	{ m_nUpDatarateQuality = val; }
-	
-	//uint32		GetWaitTime() const		{ return m_dwUploadTime - GetWaitStartTime(); }
-	uint32		GetUpStartTimeDelay() const	{ return ::GetTickCount() - m_dwUploadTime; }
-	uint32		GetWaitStartTime() const;
+	void SendPublicKeyPacket();
+	void SendSignaturePacket();
+	void ProcessPublicKeyPacket(const uint8_t *pachPacket, uint32 nSize);
+	void ProcessSignaturePacket(const uint8_t *pachPacket, uint32 nSize);
+	uint8 GetSecureIdentState();
 
-	bool		IsDownloading()	const		{ return (m_nUploadState == US_UPLOADING); }
+	void SendSecIdentStatePacket();
+	void ProcessSecIdentStatePacket(const uint8_t *pachPacket, uint32 nSize);
 
-	uint32		GetScore() const	{ return m_score; }
-	uint32		CalculateScore()	{ m_score = CalculateScoreInternal(); return m_score; }
-	void		ClearScore()		{ m_score = 0; }
-	uint16		GetUploadQueueWaitingPosition() const	{ return m_waitingPosition; }
-	void		SetUploadQueueWaitingPosition(uint16 pos)	{ m_waitingPosition = pos; }
-	uint8		GetObfuscationStatus() const;
-	uint16		GetNextRequestedPart() const;
+	uint8 GetInfoPacketsReceived() const { return m_byInfopacketsReceived; }
+	void InfoPacketsReceived();
 
-	void		AddReqBlock(Requested_Block_Struct* reqblock, bool bSignalIOThread = true);
-	void		SetUpStartTime()		{ m_dwUploadTime = ::GetTickCount(); }
-	void		SetWaitStartTime();
-	void		ClearWaitStartTime();
-	void		SendHashsetPacket(const CMD4Hash& forfileid);
-	bool		SupportMultiPacket() const	{ return m_bMultiPacket; }
-	bool		SupportExtMultiPacket() const	{ return m_fExtMultiPacket; }
+	// upload
+	uint8 GetUploadState() const { return m_nUploadState; }
+	void SetUploadState(uint8 news);
+	uint64 GetTransferredUp() const { return m_nTransferredUp; }
+	uint64 GetSessionUp() const { return m_nTransferredUp - m_nCurSessionUp; }
+	void ResetSessionUp();
+	uint32 GetUploadDatarate() const { return m_nUpDatarate; }
+	uint32 GetDisplayUploadDatarate() const
+	{
+		return IsDownloading() ? CDisplayRateCounter::ClampRate(m_displayUploadRate.GetRate()) : 0;
+	}
+	// Upload manager (broadband branch): the 60-second average speed, the
+	// UploadKickPolicy::Status shown as "warnings", and the speed in percent of the fastest slot.
+	uint32 GetUploadDatarateStable() const { return m_nUpDatarateStable; }
+	uint32 GetUploadDatarateWarnings() const { return m_nUpDatarateWarnings; }
+	void SetUploadDatarateWarnings(uint32 val) { m_nUpDatarateWarnings = val; }
+	uint32 GetUploadDatarateQuality() const { return m_nUpDatarateQuality; }
+	void SetUploadDatarateQuality(uint32 val) { m_nUpDatarateQuality = val; }
 
-	void		SetUploadFileID(CKnownFile *newreqfile);
+	uint64 GetUpStartTimeDelay() const { return ::GetTickCount64() - m_dwUploadTime; }
+	uint64 GetWaitStartTime() const;
 
-	/**
-	 *Gets the file actually on upload
-	 *
-	 */
-	const CKnownFile* GetUploadFile() const		{ return m_uploadingfile; }
+	bool IsDownloading() const { return (m_nUploadState == US_UPLOADING); }
 
-	void		SendOutOfPartReqsAndAddToWaitingQueue();
-	void		ProcessExtendedInfo(const CMemFile *data, CKnownFile *tempreqfile);
-	void		ProcessFileInfo(const CMemFile* data, const CPartFile* file);
-	void		ProcessFileStatus(bool bUdpPacket, const CMemFile* data, const CPartFile* file);
+	uint32 GetScore() const { return m_score; }
+	uint32 CalculateScore()
+	{
+		m_score = CalculateScoreInternal();
+		return m_score;
+	}
+	void ClearScore() { m_score = 0; }
+	uint16 GetUploadQueueWaitingPosition() const { return m_waitingPosition; }
+	void SetUploadQueueWaitingPosition(uint16 pos) { m_waitingPosition = pos; }
+	uint8 GetObfuscationStatus() const;
+	uint16 GetNextRequestedPart() const;
 
-	const CMD4Hash&	GetUploadFileID() const		{ return m_requpfileid; }
-	void		SetUploadFileID(const CMD4Hash& new_id);
-	void		ClearUploadFileID()		{ m_requpfileid.Clear(); m_uploadingfile = NULL;}
-	uint32		SendBlockData();
-	void		ClearUploadBlockRequests();
-	void		SendRankingInfo();
-	void		SendCommentInfo(CKnownFile *file);
-	bool		IsDifferentPartBlock() const;
-	void		UnBan();
-	void		Ban();
-	bool		m_bAddNextConnect;      // VQB Fix for LowID slots only on connection
-	uint32		GetAskedCount() const		{ return m_cAsked; }
-	void		AddAskedCount()			{ m_cAsked++; }
-	void		ClearAskedCount()		{ m_cAsked = 1; }	// 1, because it's cleared *after* the first request...
-	void		FlushSendBlocks();	// call this when you stop upload,
-						// or the socket might be not able to send
-	void		SetLastUpRequest()		{ m_dwLastUpRequest = ::GetTickCount(); }
-	uint32		GetLastUpRequest() const	{ return m_dwLastUpRequest; }
-	size_t		GetUpPartCount() const		{ return m_upPartStatus.size(); }
+	void AddReqBlock(Requested_Block_Struct *reqblock, bool bSignalIOThread = true);
+	void SetUpStartTime() { m_dwUploadTime = ::GetTickCount64(); }
+	uint64 GetUpStartTime() const { return m_dwUploadTime; }
+	void SetWaitStartTime();
+	void ClearWaitStartTime();
+	void SendHashsetPacket(const CMD4Hash &forfileid);
+	bool SupportMultiPacket() const { return m_bMultiPacket; }
+	bool SupportExtMultiPacket() const { return m_fExtMultiPacket; }
 
+	void SetUploadFileID(CKnownFile *newreqfile);
 
-	//download
-	void		SetRequestFile(CPartFile* reqfile);
-	CPartFile*	GetRequestFile() const		{ return m_reqfile; }
+	/// The file currently being uploaded.
+	const CKnownFile *GetUploadFile() const { return m_uploadingfile; }
 
-	uint8		GetDownloadState() const	{ return m_nDownloadState; }
-	void		SetDownloadState(uint8 byNewState);
-	uint32		GetLastAskedTime() const	{ return m_dwLastAskedTime; }
-	void		ResetLastAskedTime()		{ m_dwLastAskedTime = 0; }
+	void SendOutOfPartReqsAndAddToWaitingQueue();
+	void EndUploadSessionWithStatus(CKnownFile *file);
+	bool HasQueuedBlockInCorruptPart(const CKnownFile *file);
+	void ProcessExtendedInfo(const CMemFile *data, CKnownFile *tempreqfile);
+	void ProcessFileInfo(const CMemFile *data, const CPartFile *file);
+	void ProcessFileStatus(bool bUdpPacket, const CMemFile *data, const CPartFile *file);
 
-	bool		IsPartAvailable(uint16 iPart) const
-					{ return ( iPart < m_downPartStatus.size() ) ? m_downPartStatus.get(iPart) : 0; }
-	bool		IsUpPartAvailable(uint16 iPart) const
-					{ return ( iPart < m_upPartStatus.size() ) ? m_upPartStatus.get(iPart) : 0;}
+	const CMD4Hash &GetUploadFileID() const { return m_requpfileid; }
+	void SetUploadFileID(const CMD4Hash &new_id);
+	void ClearUploadFileID()
+	{
+		m_requpfileid.Clear();
+		m_uploadingfile = NULL;
+	}
+	uint32 SendBlockData();
+	void ClearUploadBlockRequests();
+	void SendRankingInfo();
+	void SendCommentInfo(CKnownFile *file);
+	bool IsDifferentPartBlock() const;
+	void UnBan();
+	void Ban();
+	bool m_bAddNextConnect; // VQB Fix for LowID slots only on connection
+	uint32 GetAskedCount() const { return m_cAsked; }
+	void AddAskedCount() { m_cAsked++; }
+	void ClearAskedCount() { m_cAsked = 1; } // 1, because it's cleared *after* the first request...
+	void FlushSendBlocks();                  // call this when you stop upload,
+						 // or the socket might be not able to send
+	void SetLastUpRequest() { m_dwLastUpRequest = ::GetTickCount64(); }
+	uint64 GetLastUpRequest() const { return m_dwLastUpRequest; }
+	size_t GetUpPartCount() const { return m_upPartStatus.size(); }
 
-	const BitVector& GetPartStatus() const		{ return m_downPartStatus; }
-	const BitVector& GetUpPartStatus() const	{ return m_upPartStatus; }
-	float		GetKBpsDown() const				{ return kBpsDown; }
-	float		CalculateKBpsDown();
-	uint16		GetRemoteQueueRank() const	{ return m_nRemoteQueueRank; }
-	uint16		GetOldRemoteQueueRank() const	{ return m_nOldRemoteQueueRank; }
-	void		SetRemoteQueueFull(bool flag)	{ m_bRemoteQueueFull = flag; }
-	bool		IsRemoteQueueFull() const	{ return m_bRemoteQueueFull; }
-	void		SetRemoteQueueRank(uint16 nr);
-	bool		AskForDownload();
-	void		SendStartupLoadReq();
-	void		SendFileRequest();
-	void		ProcessHashSet(const uint8_t* packet, uint32 size);
-	bool		AddRequestForAnotherFile(CPartFile* file);
-	bool		DeleteFileRequest(CPartFile* file);
-	void		DeleteAllFileRequests();
-	void		SendBlockRequests();
-	void		ProcessBlockPacket(const uint8_t* packet, uint32 size, bool packed, bool largeblocks);
-	uint16		GetAvailablePartCount() const;
+	// download
+	void SetRequestFile(CPartFile *reqfile);
+	CPartFile *GetRequestFile() const { return m_reqfile; }
 
-	bool		SwapToAnotherFile(bool bIgnoreNoNeeded, bool ignoreSuspensions, bool bRemoveCompletely, CPartFile* toFile = NULL);
-	void		UDPReaskACK(uint16 nNewQR);
-	void		UDPReaskFNF();
-	void		UDPReaskForDownload();
-	bool		IsSourceRequestAllowed();
-	uint16		GetUpCompleteSourcesCount() const	{ return m_nUpCompleteSourcesCount; }
-	void		SetUpCompleteSourcesCount(uint16 n)	{ m_nUpCompleteSourcesCount = n; }
+	uint8 GetDownloadState() const { return m_nDownloadState; }
+	void SetDownloadState(uint8 byNewState);
+	uint64 GetLastAskedTime() const { return m_dwLastAskedTime; }
+	void ResetLastAskedTime() { m_dwLastAskedTime = 0; }
+	// Ask over TCP as soon as the source would not count it as aggressive (see RequestPacing.h).
+	void AskAgainSoon();
 
-	//chat
-	uint8		GetChatState()			{ return m_byChatstate; }
-	void		SetChatState(uint8 nNewS)	{ m_byChatstate = nNewS; }
-	EChatCaptchaState GetChatCaptchaState() const	{ return (EChatCaptchaState)m_nChatCaptchaState; }
-	void		ProcessCaptchaRequest(CMemFile* data);
-	void		ProcessCaptchaReqRes(uint8 nStatus);
-	void		ProcessChatMessage(wxString message);
+	// The source has a part the requested file still misses.
+	bool HasPartWeNeed() const;
+	bool IsPartAvailable(uint16 iPart) const
+	{
+		return (iPart < m_downPartStatus.size()) ? m_downPartStatus.get(iPart) : 0;
+	}
+	bool IsUpPartAvailable(uint16 iPart) const
+	{
+		return (iPart < m_upPartStatus.size()) ? m_upPartStatus.get(iPart) : 0;
+	}
+
+	const BitVector &GetPartStatus() const { return m_downPartStatus; }
+	const BitVector &GetUpPartStatus() const { return m_upPartStatus; }
+	// Smoothed rate for pipelining and slow-source decisions.
+	float GetKBpsDown() const { return kBpsDown; }
+	uint32 GetDisplayDownloadRate() const
+	{
+		return GetDownloadState() == DS_DOWNLOADING
+			       ? CDisplayRateCounter::ClampRate(m_displayDownloadRate.GetRate())
+			       : 0;
+	}
+	float GetDisplayKBpsDown() const { return static_cast<float>(GetDisplayDownloadRate()) / 1024.0f; }
+	float CalculateKBpsDown();
+	uint16 GetRemoteQueueRank() const { return m_nRemoteQueueRank; }
+	uint16 GetOldRemoteQueueRank() const { return m_nOldRemoteQueueRank; }
+	void SetRemoteQueueFull(bool flag) { m_bRemoteQueueFull = flag; }
+	bool IsRemoteQueueFull() const { return m_bRemoteQueueFull; }
+	void SetRemoteQueueRank(uint16 nr);
+	bool AskForDownload();
+	void SendStartupLoadReq();
+	void SendHashsetRequest();
+	void SendFileRequest();
+	void ProcessHashSet(const uint8_t *packet, uint32 size);
+	bool AddRequestForAnotherFile(CPartFile *file);
+	bool DeleteFileRequest(CPartFile *file);
+	void DeleteAllFileRequests();
+	void SendBlockRequests();
+	void ProcessBlockPacket(const uint8_t *packet, uint32 size, bool packed, bool largeblocks);
+	uint16 GetAvailablePartCount() const;
+	bool HasUsefulBlocksFor(CUpDownClient *other) const;
+
+	bool SwapToAnotherFile(bool bIgnoreNoNeeded,
+		bool ignoreSuspensions,
+		bool bRemoveCompletely,
+		CPartFile *toFile = NULL);
+	void UDPReaskACK(uint16 nNewQR);
+	void UDPReaskFNF();
+	void UDPReaskForDownload();
+	bool IsSourceRequestAllowed();
+	uint16 GetUpCompleteSourcesCount() const { return m_nUpCompleteSourcesCount; }
+	void SetUpCompleteSourcesCount(uint16 n) { m_nUpCompleteSourcesCount = n; }
+
+	// chat
+	uint8 GetChatState() { return m_byChatstate; }
+	void SetChatState(uint8 nNewS)
+	{
+		m_byChatstate = nNewS;
+		if (nNewS == MS_NONE &&
+			(m_nChatCaptchaState == CA_ACCEPTING || m_nChatCaptchaState == CA_CAPTCHARECV ||
+				m_nChatCaptchaState == CA_SOLUTIONSENT)) {
+			m_nChatCaptchaState = CA_NONE;
+		}
+	}
+	EChatCaptchaState GetChatCaptchaState() const { return (EChatCaptchaState)m_nChatCaptchaState; }
+	uint32 GetPendingChatCaptchaId() const
+	{
+		return GetChatCaptchaState() == CA_CAPTCHARECV && IsConnected() ? m_chatCaptchaId : 0;
+	}
+	void ProcessCaptchaRequest(CMemFile *data);
+	void ProcessCaptchaReqRes(uint8 nStatus);
+	void ProcessChatMessage(wxString message);
 	// message filtering
-	uint8		GetMessagesReceived() const	{ return m_cMessagesReceived; }
-	void		IncMessagesReceived()		{ m_cMessagesReceived < 255 ? ++m_cMessagesReceived : 255; }
-	uint8		GetMessagesSent() const		{ return m_cMessagesSent; }
-	void		IncMessagesSent()		{ m_cMessagesSent < 255 ? ++m_cMessagesSent : 255; }
-	bool		IsSpammer() const		{ return m_fIsSpammer; }
-	void		SetSpammer(bool bVal);
-	bool		IsMessageFiltered(const wxString& message);
+	uint8 GetMessagesReceived() const { return m_cMessagesReceived; }
+	void IncMessagesReceived() { m_cMessagesReceived < 255 ? ++m_cMessagesReceived : 255; }
+	uint8 GetMessagesSent() const { return m_cMessagesSent; }
+	void IncMessagesSent() { m_cMessagesSent < 255 ? ++m_cMessagesSent : 255; }
+	bool IsSpammer() const { return m_fIsSpammer; }
+	void SetSpammer(bool bVal);
+	bool IsMessageFiltered(const wxString &message);
 
-	//File Comment
-	const wxString&	GetFileComment() const		{ return m_strComment; }
-	uint8		GetFileRating() const		{ return m_iRating; }
+	// File Comment
+	const wxString &GetFileComment() const { return m_strComment; }
+	uint8 GetFileRating() const { return m_iRating; }
 
-	const wxString&	GetSoftStr() const		{ return m_clientSoftString; }
-	const wxString&	GetSoftVerStr() const		{ return m_clientVerString; }
+	const wxString &GetSoftStr() const { return m_clientSoftString; }
+	const wxString &GetSoftVerStr() const { return m_clientVerString; }
 	const wxString GetServerName() const;
 
-	uint16		GetKadPort() const		{ return m_nKadPort; }
-	void		SetKadPort(uint16 nPort)	{ m_nKadPort = nPort; }
+	uint16 GetKadPort() const { return m_nKadPort; }
+	void SetKadPort(uint16 nPort) { m_nKadPort = nPort; }
 
 	// Kry - AICH import
-	void		SetReqFileAICHHash(CAICHHash* val);
-	CAICHHash*	GetReqFileAICHHash() const	{return m_pReqFileAICHHash;}
-	bool		IsSupportingAICH() const	{return m_fSupportsAICH & 0x01;}
-	void		SendAICHRequest(CPartFile* pForFile, uint16 nPart);
-	bool		IsAICHReqPending() const	{return m_fAICHRequested; }
-	void		ProcessAICHAnswer(const uint8_t* packet, uint32 size);
-	void		ProcessAICHRequest(const uint8_t* packet, uint32 size);
-	void		ProcessAICHFileHash(CMemFile* data, const CPartFile* file);
+	void SetReqFileAICHHash(CAICHHash *val);
+	CAICHHash *GetReqFileAICHHash() const { return m_pReqFileAICHHash; }
+	bool IsSupportingAICH() const { return m_fSupportsAICH & 0x01; }
+	void SendAICHRequest(CPartFile *pForFile, uint16 nPart);
+	bool IsAICHReqPending() const { return m_fAICHRequested; }
+	void ProcessAICHAnswer(const uint8_t *packet, uint32 size);
+	void ProcessAICHRequest(const uint8_t *packet, uint32 size);
+	void ProcessAICHFileHash(CMemFile *data, const CPartFile *file);
 
-	EUtf8Str	GetUnicodeSupport() const;
+	EUtf8Str GetUnicodeSupport() const;
 
 	// Barry - Process zip file as it arrives, don't need to wait until end of block
-	int		unzip(Pending_Block_Struct *block, uint8_t *zipped, uint32 lenZipped, uint8_t **unzipped, uint32 *lenUnzipped, int iRecursion = 0);
-	void		UpdateDisplayedInfo(bool force = false);
-	int		GetFileListRequested() const	{ return m_iFileListRequested; }
-	void		SetFileListRequested(int iFileListRequested) { m_iFileListRequested = iFileListRequested; }
+	int unzip(Pending_Block_Struct *block,
+		uint8_t *zipped,
+		uint32 lenZipped,
+		uint8_t **unzipped,
+		uint32 *lenUnzipped,
+		int iRecursion = 0);
+	void UpdateDisplayedInfo(bool force = false);
 
-	void		ResetFileStatusInfo();
-
-	bool		CheckHandshakeFinished() const;
-
-	bool		GetSentCancelTransfer() const	{ return m_fSentCancelTransfer; }
-	void		SetSentCancelTransfer(bool bVal)	{ m_fSentCancelTransfer = bVal; }
-
-	DEBUG_ONLY( wxString	GetClientFullInfo(); )
-	wxString	GetClientShortInfo();
-
-	const wxString& GetClientOSInfo() const		{ return m_sClientOSInfo; }
-
-	void		ProcessPublicIPAnswer(const uint8_t* pbyData, uint32 uSize);
-	void		SendPublicIPRequest();
-
+	// "View Files" (browse): the search ID this peer's listing is filed under, allocated before
+	// the request goes out -- by the EC handler for a remote browse, by RequestSharedFileList
+	// for a local one -- so it is the single key for the browse everywhere. 0 means never
+	// browsed.
+	uint32 GetBrowseSearchId() const { return m_browseSearchId; }
+	/// Whether this browse was asked for by a remote client rather than here. Recorded when the
+	/// ID is pinned, NOT inferred from the ID being set: a local browse allocates one of its
+	/// own before the request goes out, so "has an ID" stopped telling the two apart.
+	/// Simplifying this back to `m_browseSearchId != 0` compiles, passes, and silently stops
+	/// every local browse revealing its tab. Both the result path and the browse-started
+	/// notification need the answer: a browse someone else asked for must not pull this user's
+	/// panel or selection.
+	bool IsBrowseEcInitiated() const { return m_browseEcInitiated; }
 	/**
-	 * Sets the current socket of the client.
+	 * Hand the next browse of this peer an ID somebody else allocated.
 	 *
-	 * @param socket The pointer to the new socket, can be NULL.
+	 * Only the EC and friend handlers call this; a local browse chooses its own inside
+	 * RequestSharedFileList, so pinning is also what marks the browse as somebody else's.
 	 *
-	 * Please note that this function DOES NOT delete the old socket.
+	 * 0 means "nothing to pin", not "forget the ID you have": both callers pass the EC-
+	 * allocated ID or 0, and 0 is what a monolithic browse and a legacy EC client both supply.
+	 * Wiping the remembered ID on those left RequestSharedFileList unable to find the peer's
+	 * previous record, so it allocated afresh and orphaned the registration, results and browse
+	 * record behind it.
+	 *
+	 * The pin is consumed by the next RequestSharedFileList, which otherwise chooses for
+	 * itself. Whether one was pinned cannot be inferred later: an ID whose record has been
+	 * disposed of looks exactly like one just handed over.
 	 */
-	void		SetSocket(CClientTCPSocket* socket);
+	void PinBrowseSearchId(uint32 id)
+	{
+		if (id == 0) {
+			return;
+		}
+		m_browseSearchId = id;
+		m_browseEcInitiated = true;
+		m_browsePinned = true;
+	}
 
-	/**
-	 * Function for accessing the socket owned by a client.
-	 *
-	 * @return The pointer (can be NULL) to the socket used by this client.
-	 *
-	 * Please note that the socket object is quite volatile and can be removed
-	 * from one function call to the next, therefore, you should normally use
-	 * the safer functions below, which all check if the socket is valid before
-	 * deferring it.
-	 */
-	CClientTCPSocket* GetSocket() const		{ return m_socket; }
+	void ResetFileStatusInfo();
 
-	/**
-	 * Safe function for checking if the socket is connected.
-	 *
-	 * @return True if the socket exists and is connected, false otherwise.
-	 */
-	bool		IsConnected() const;
+	bool CheckHandshakeFinished() const;
 
-	/**
-	 * Safe function for sending packets.
-	 *
-	 * @return True if the socket exists and the packet was sent, false otherwise.
-	 */
-	bool		SendPacket(CPacket* packet, bool delpacket = true, bool controlpacket = true);
+	bool GetSentCancelTransfer() const { return m_fSentCancelTransfer; }
+	void SetSentCancelTransfer(bool bVal) { m_fSentCancelTransfer = bVal; }
 
-	/**
-	 * Per-tick poke from CPartFile::Process. Re-arms this client's
-	 * socket if it suspended last tick because the global
-	 * CDownloadBandwidthThrottler bucket was empty, and returns the
-	 * client's current observed download speed for the per-file
-	 * kBpsDown display sum.
-	 *
-	 * The download cap (thePrefs::GetMaxDownload()) is enforced
-	 * globally inside the throttler, not per-client.
-	 */
-	float		TickDownloadAndMeasure();
+	DEBUG_ONLY(wxString GetClientFullInfo();)
+	wxString GetClientShortInfo();
 
-	/**
-	 * Sends a message to a client
-	 *
-	 * @return True if sent, false if connecting
-	 */
-	bool		SendChatMessage(const wxString& message);
+	const wxString &GetClientOSInfo() const { return m_sClientOSInfo; }
 
-	bool		HasBlocks() const		{ return !m_BlockRequests_queue.empty(); }
+	void ProcessPublicIPAnswer(const uint8_t *pbyData, uint32 uSize);
+	void SendPublicIPRequest();
+
+	/// Sets the client's current socket, which may be NULL. Does NOT delete the old one.
+	void SetSocket(CClientTCPSocket *socket);
+
+	/// Replaces a disconnected current socket, deleting it before installing the replacement.
+	/// Returns false when the current socket is still connected.
+	bool ReplaceSocket(CClientTCPSocket *socket);
+
+	/// The socket this client uses, possibly NULL. The socket object is volatile and can vanish
+	/// between two calls, so prefer the safer wrappers below, which check it first.
+	CClientTCPSocket *GetSocket() const { return m_socket; }
+
+	/// True if the socket exists and is connected.
+	bool IsConnected() const;
+
+	/// Sends a packet. False if there is no socket or the send failed.
+	bool SendPacket(CPacket *packet, bool delpacket = true, bool controlpacket = true);
+#ifdef ENABLE_IPV6
+	//! Queue a deferred OP_CHANGE_CLIENT_IP for this hello-complete IPv6 peer.
+	void MarkIPv6ChangeNotificationPending();
+	//! Allows deferred IPv6 notifications after the current connection's hello exchange.
+	void MarkIPv6ChangeConnectionReady();
+#endif
+
+	/// Per-tick poke from CPartFile::Process. Re-arms this client's socket if it suspended last
+	/// tick because the global CDownloadBandwidthThrottler bucket was empty, and returns the
+	/// client's current observed download speed for the per-file smoothed rate sum. The
+	/// download cap (thePrefs::GetMaxDownload()) is enforced globally inside the throttler, not
+	/// per client.
+	float TickDownloadAndMeasure();
+
+	/// Sends a message to the client. False if still connecting.
+	bool SendChatMessage(const wxString &message);
+
+	bool HasBlocks() const { return !m_BlockRequests_queue.empty(); }
 
 	/* Source comes from? */
-	ESourceFrom		GetSourceFrom() const	{ return m_nSourceFrom; }
-	void			SetSourceFrom(ESourceFrom val)	{ m_nSourceFrom = val; }
+	ESourceFrom GetSourceFrom() const { return m_nSourceFrom; }
+	void SetSourceFrom(ESourceFrom val) { m_nSourceFrom = val; }
 
 	/* Kad buddy support */
 	// ID
-	const uint8_t*	GetBuddyID() const	{ return m_achBuddyID; }
-	void		SetBuddyID(const uint8_t* m_achTempBuddyID);
-	bool		HasValidBuddyID() const		{ return m_bBuddyIDValid; }
+	const uint8_t *GetBuddyID() const { return m_achBuddyID; }
+	void SetBuddyID(const uint8_t *m_achTempBuddyID);
+	bool HasValidBuddyID() const { return m_bBuddyIDValid; }
 	/* IP */
-	void		SetBuddyIP( uint32 val )	{ m_nBuddyIP = val; }
-	uint32		GetBuddyIP() const		{ return m_nBuddyIP; }
+	void SetBuddyIP(uint32 val) { m_nBuddyIP = val; }
+	uint32 GetBuddyIP() const { return m_nBuddyIP; }
 	/* Port */
-	void		SetBuddyPort( uint16 val )	{ m_nBuddyPort = val; }
-	uint16		GetBuddyPort() const		{ return m_nBuddyPort; }
+	void SetBuddyPort(uint16 val) { m_nBuddyPort = val; }
+	uint16 GetBuddyPort() const { return m_nBuddyPort; }
 
-	//KadIPCheck
-	bool		SendBuddyPingPong()		{ return m_dwLastBuddyPingPongTime < ::GetTickCount(); }
-	bool		AllowIncomeingBuddyPingPong()	{ return m_dwLastBuddyPingPongTime < (::GetTickCount()-(3*60*1000)); }
-	void		SetLastBuddyPingPongTime()	{ m_dwLastBuddyPingPongTime = (::GetTickCount()+(10*60*1000)); }
-	EKadState	GetKadState() const		{ return m_nKadState; }
-	void		SetKadState(EKadState nNewS)	{ m_nKadState = nNewS; }
-	uint8		GetKadVersion()			{ return m_byKadVersion; }
-	void		ProcessFirewallCheckUDPRequest(CMemFile *data);
+	// KadIPCheck
+	bool IsBuddyPingDue() const { return m_buddyLiveness.PingDue(::GetTickCount64()); }
+	bool AllowIncomingBuddyPing() const { return m_buddyLiveness.AllowIncomingPing(::GetTickCount64()); }
+	void RecordBuddyPingSent() { m_buddyLiveness.PingSent(::GetTickCount64()); }
+	void RecordBuddyPingReceived() { m_buddyLiveness.PingReceived(::GetTickCount64()); }
+	void RecordBuddyPongReceived() { m_buddyLiveness.PongReceived(::GetTickCount64()); }
+	void RecordBuddyPacketReceived() { m_buddyLiveness.ReceivedPacket(::GetTickCount64()); }
+	bool HasBuddyTimedOut() const
+	{
+		return m_buddyLiveness.Expired(::GetTickCount64(), m_byKadVersion != 0);
+	}
+	EKadState GetKadState() const { return m_nKadState; }
+	void SetKadState(EKadState nNewS)
+	{
+		if (nNewS == KS_CONNECTED_BUDDY && m_nKadState != KS_CONNECTED_BUDDY) {
+			m_buddyLiveness.Reset(::GetTickCount64());
+		}
+		m_nKadState = nNewS;
+	}
+	uint8 GetKadVersion() { return m_byKadVersion; }
+	void ProcessFirewallCheckUDPRequest(CMemFile *data);
+
+	//! What the peer claimed in CT_MOD_MISCOPTIONS (eMuleAI vendor capabilities). Recorded
+	//! only: aMule implements none of them and advertises none back. See
+	//! src/PeerCapabilities.h.
+	const CPeerCapabilities &GetModCapabilities() const { return m_modCapabilities; }
+	//! The peer's own IPv6 address from CT_MOD_IP_V6, big-endian, 16 bytes.
+	//! Only meaningful while HasModIPv6() is true.
+	const uint8_t *GetModIPv6() const { return m_modIPv6; }
+	bool HasModIPv6() const { return m_hasModIPv6; }
+#ifdef ENABLE_IPV6
+	//! Replaces a peer's advertised IPv6 after OP_CHANGE_CLIENT_IP validation.
+	void UpdateModIPv6(const CNetworkAddress &address);
+	void SendPendingIPv6Change();
+#endif
+	//! The peer's serving buddy's IPv6 address from CT_EMULE_SERVINGBUDDYIPV6, big-endian, 16
+	//! bytes. Only meaningful while HasServingBuddyIPv6() is true.
+	const uint8_t *GetServingBuddyIPv6() const { return m_servingBuddyIPv6; }
+	bool HasServingBuddyIPv6() const { return m_hasServingBuddyIPv6; }
 	// Kad added by me
-	bool		SendBuddyPing();
+	bool SendBuddyPing();
 
 	/* Returns the client hash type (SO_EMULE, mldonkey, etc) */
-	int		GetHashType() const;
+	int GetHashType() const;
 
-	/**
-	 * Checks that a client isn't aggressively re-asking for files.
-	 *
-	 * Call this when a file is requested. If the time since the last request is
-	 * less than MIN_REQUESTTIME, 3 is added to the m_Aggressiveness variable.
-	 * If the time since the last request is >= MIN_REQUESTTIME, the variable is
-	 * decremented by 1. The client is banned if the variable reaches 10 or above.
-	 *
-	 * To check if a client is aggressive use the IsClientAggressive() function.
-	 *
-	 * Currently this function is called when the following packets are received:
-	 *  - OP_STARTUPLOADREQ
-	 *  - OP_REASKFILEPING
-	 */
-	void		CheckForAggressive();
+	/// Checks that a client isn't aggressively re-asking for files. Call on every file request:
+	/// a gap below MIN_REQUESTTIME adds 3 to m_Aggressiveness, a longer one subtracts 1, and
+	/// the client is banned at 10. Read the verdict with IsClientAggressive(). Currently called
+	/// for OP_STARTUPLOADREQ and OP_REASKFILEPING.
+	void CheckForAggressive();
 
-	const wxString&	GetClientModString() const	{ return m_strModVersion; }
+	const wxString &GetClientModString() const { return m_strModVersion; }
 
-	const wxString&	GetClientVerString() const	{ return m_fullClientVerString; }
+	const wxString &GetClientVerString() const { return m_fullClientVerString; }
 
-	const wxString&	GetVersionString() const	{ return m_clientVersionString; }
+	const wxString &GetVersionString() const { return m_clientVersionString; }
 
-	void		UpdateStats();
+	void UpdateStats();
 
 	/* Returns a pointer to the credits, only for hash purposes */
-	void*		GetCreditsHash() const { return (void*)credits; }
+	void *GetCreditsHash() const { return (void *)credits; }
 
-	uint16		GetLastDownloadingPart() const { return m_lastDownloadingPart; }
+	uint16 GetLastDownloadingPart() const { return m_lastDownloadingPart; }
 
-	bool		GetOSInfoSupport() const { return m_fOsInfoSupport; }
+	bool GetOSInfoSupport() const { return m_fOsInfoSupport; }
 
-	bool		GetVBTTags() const { return m_fValueBasedTypeTags; }
+	uint16 GetLastPartAsked() const { return m_lastPartAsked; }
 
-	uint16		GetLastPartAsked() const { return m_lastPartAsked; }
+	void SetLastPartAsked(uint16 nPart) { m_lastPartAsked = nPart; }
 
-	void		SetLastPartAsked(uint16 nPart) { m_lastPartAsked = nPart; }
+	CFriend *GetFriend() const { return m_Friend; }
 
-	CFriend*	GetFriend() const { return m_Friend; }
+	void SetFriend(CFriend *newfriend) { m_Friend = newfriend; }
 
-	void		SetFriend(CFriend* newfriend) { m_Friend = newfriend; }
+	bool IsIdentified() const;
 
-	bool		IsIdentified() const;
+	bool IsBadGuy() const;
 
-	bool		IsBadGuy() const;
+	bool SUIFailed() const;
 
-	bool		SUIFailed() const;
+	bool SUINeeded() const;
 
-	bool		SUINeeded() const;
+	bool SUINotSupported() const;
 
-	bool		SUINotSupported() const;
+	uint64 GetDownloadedTotal() const;
 
-	uint64		GetDownloadedTotal() const;
+	uint64 GetUploadedTotal() const;
 
-	uint64		GetUploadedTotal() const;
+	double GetScoreRatio() const;
 
-	double		GetScoreRatio() const;
+	//! The credit modifier to show the user: no identity gate, unlike GetScoreRatio.
+	double GetCreditRatio() const;
 
-	uint32		GetCreationTime() const { return m_nCreationTime; }
+	bool SupportsLargeFiles() const { return m_fSupportsLargeFiles; }
 
-	bool		SupportsLargeFiles() const { return m_fSupportsLargeFiles; }
-
-	EIdentState	GetCurrentIdentState() const { return credits ? credits->GetCurrentIdentState(GetIP()) : IS_NOTAVAILABLE; }
+	EIdentState GetCurrentIdentState() const
+	{
+		return credits ? credits->GetCurrentIdentState(GetUserAddress()) : IS_NOTAVAILABLE;
+	}
 
 #ifdef __DEBUG__
 	/* Kry - Debug. See connection_reason definition comment below */
-	void		SetConnectionReason(const wxString& reason) { connection_reason = reason; }
+	void SetConnectionReason(const wxString &reason) { connection_reason = reason; }
 #endif
 
 	// Encryption / Obfuscation / ConnectOptions
-	bool		SupportsCryptLayer() const			{ return m_fSupportsCryptLayer; }
-	bool		RequestsCryptLayer() const			{ return SupportsCryptLayer() && m_fRequestsCryptLayer; }
-	bool		RequiresCryptLayer() const			{ return RequestsCryptLayer() && m_fRequiresCryptLayer; }
-	bool		SupportsDirectUDPCallback() const		{ return m_fDirectUDPCallback != 0 && HasValidHash() && GetKadPort() != 0; }
-	uint32_t	GetDirectCallbackTimeout() const		{ return m_dwDirectCallbackTimeout; }
-	bool		HasObfuscatedConnectionBeenEstablished() const	{ return m_hasbeenobfuscatinglately; }
+	bool SupportsCryptLayer() const { return m_fSupportsCryptLayer; }
+	bool RequestsCryptLayer() const { return SupportsCryptLayer() && m_fRequestsCryptLayer; }
+	bool RequiresCryptLayer() const { return RequestsCryptLayer() && m_fRequiresCryptLayer; }
+	bool SupportsDirectUDPCallback() const
+	{
+		return m_fDirectUDPCallback != 0 && HasValidHash() && GetKadPort() != 0;
+	}
+	uint64_t GetDirectCallbackTimeout() const { return m_dwDirectCallbackTimeout; }
+	bool HasObfuscatedConnectionBeenEstablished() const { return m_hasbeenobfuscatinglately; }
 
-	void		SetCryptLayerSupport(bool bVal)			{ m_fSupportsCryptLayer = bVal ? 1 : 0; }
-	void		SetCryptLayerRequest(bool bVal)			{ m_fRequestsCryptLayer = bVal ? 1 : 0; }
-	void		SetCryptLayerRequires(bool bVal)		{ m_fRequiresCryptLayer = bVal ? 1 : 0; }
-	void		SetDirectUDPCallbackSupport(bool bVal)		{ m_fDirectUDPCallback = bVal ? 1 : 0; }
-	void		SetConnectOptions(uint8_t options, bool encryption = true, bool callback = true); // shortcut, sets crypt, callback, etc from the tagvalue we receive
-	bool		ShouldReceiveCryptUDPPackets() const;
+	void SetCryptLayerSupport(bool bVal) { m_fSupportsCryptLayer = bVal ? 1 : 0; }
+	void SetCryptLayerRequest(bool bVal) { m_fRequestsCryptLayer = bVal ? 1 : 0; }
+	void SetCryptLayerRequires(bool bVal) { m_fRequiresCryptLayer = bVal ? 1 : 0; }
+	void SetDirectUDPCallbackSupport(bool bVal) { m_fDirectUDPCallback = bVal ? 1 : 0; }
+	void SetConnectOptions(uint8_t options,
+		bool encryption = true,
+		bool callback = true); // shortcut, sets crypt, callback, etc from the tagvalue we receive
+	bool ShouldReceiveCryptUDPPackets() const;
+	//! Whether an ed2k stream to this peer should carry obfuscation.
+	bool WantsStreamObfuscation() const;
 
-	bool		HasDisabledSharedFiles() const { return m_fNoViewSharedFiles; }
+	bool HasDisabledSharedFiles() const { return m_fNoViewSharedFiles; }
 
 private:
+	// Sends OP_MESSAGE on the open connection, without SendChatMessage()'s chat bookkeeping.
+	void SendChatPacket(const wxString &message);
+	void RefreshObfuscationState();
 
-	CClientCredits	*credits;
-	CFriend		*m_Friend;
+	CClientCredits *credits;
+	CFriend *m_Friend;
 
-	uint64		m_nTransferredUp;
-	sint64		m_nCurQueueSessionPayloadUp;
-	sint64		m_addedPayloadQueueSession;
+	uint64 m_nTransferredUp;
+	uint64 m_uploadReadSession = 0; // protected by m_blockListLock; rejects late read completions
 
-	struct TransferredData {
-		uint32	datalen;
-		uint32	timestamp;
+	struct TransferredData
+	{
+		uint32 datalen;
+		uint64 timestamp;
 	};
 
-	//////////////////////////////////////////////////////////
-	// Upload data rate computation
-	//
-	uint32		m_nUpDatarate;
-	uint32		m_nUpDatarateStable;
-	uint32		m_nUpDatarateWarnings;
-	uint32		m_nUpDatarateQuality;
-	uint32		m_nSumForAvgUpDataRate;
-	uint32		m_nSumForAvgUpDataRate_stable;
+	// Upload data rate computation. Atomic: CUploadDiskIOThread reads the rate.
+	std::atomic<uint32> m_nUpDatarate;
+	void ResetDisplayUploadRate();
+	CDisplayRateCounter m_displayUploadRate;
+	uint64 m_lastDisplayUploadSample = 0;
+	CDisplayRateCounter m_displayDownloadRate;
+	uint32 m_nSumForAvgUpDataRate;
 	std::list<TransferredData> m_AvarageUDR_list;
+
+	// The same average over 60 seconds, for the upload manager. Main thread only.
+	uint32 m_nUpDatarateStable;
+	uint32 m_nUpDatarateWarnings;
+	uint32 m_nUpDatarateQuality;
+	uint64 m_nSumForAvgUpDataRateStable;
 	std::list<TransferredData> m_AvarageUDR_list_stable;
 
-
-
-	/**
-	 * This struct is used to keep track of CPartFiles which this source shares.
-	 */
-	struct A4AFStamp {
+	/// Tracks the CPartFiles this source shares.
+	struct A4AFStamp
+	{
 		//! Signifies if this sources has needed parts for this file.
 		bool NeededParts;
 		//! This is set when we wish to avoid swapping to this file for a while.
-		uint32 timestamp;
+		uint64 timestamp;
 	};
 
 	//! I typedef in the name of readability!
-	typedef std::map<CPartFile*, A4AFStamp> A4AFList;
+	typedef std::map<CPartFile *, A4AFStamp> A4AFList;
 	//! This list contains all PartFiles which this client can be used as a source for.
 	A4AFList m_A4AF_list;
 
-	/**
-	 * Helper function used by SwapToAnotherFile().
-	 *
-	 * @param it The iterator of the PartFile to be examined.
-	 * @param ignorenoneeded Do not check for the status NoNeededParts when checking the file.
-	 * @param ignoresuspended Do not check the timestamp when checking the file.
-	 * @return True if the file is a viable target, false otherwise.
-	 *
-	 * This function is used to perform checks to see if we should consider
-	 * this file a viable target for A4AF swapping. Unless ignoresuspended is
-	 * true, it will examine the timestamp of the file and reset it if needed.
-	 */
-	bool		IsValidSwapTarget( A4AFList::iterator it, bool ignorenoneeded = false, bool ignoresuspended = false );
+	/// Helper for SwapToAnotherFile(): true if the file at @a it is a viable A4AF swap target.
+	/// @a ignorenoneeded skips the NoNeededParts status check; @a ignoresuspended skips the
+	/// timestamp check, which otherwise also resets the timestamp when needed.
+	bool IsValidSwapTarget(
+		A4AFList::iterator it, bool ignorenoneeded = false, bool ignoresuspended = false);
 
-	CPartFile*	m_reqfile;
+	CPartFile *m_reqfile;
 
-	// base
-	void		Init();
-	bool		ProcessHelloTypePacket(const CMemFile& data);
-	void		SendHelloTypePacket(CMemFile* data);
-	void		SendFirewallCheckUDPRequest();
-	void		ClearHelloProperties(); // eMule 0.42
+	void Init();
+	bool ProcessHelloTypePacket(const CMemFile &data);
+	void SendHelloTypePacket(CMemFile *data);
+	void SendFirewallCheckUDPRequest();
+	void ClearHelloProperties(); // eMule 0.42
 
-	uint32		m_dwUserIP;
-	uint32		m_nConnectIP;		// holds the supposed IP or (after we had a connection) the real IP
-	uint32		m_dwServerIP;
-	uint32		m_nUserIDHybrid;
-	uint16_t	m_nUserPort;
-	int16		m_nServerPort;
-	uint32		m_nClientVersion;
-	uint32		m_cSendblock;
-	uint8		m_byEmuleVersion;
-	uint8		m_byDataCompVer;
-	bool		m_bEmuleProtocol;
-	wxString	m_Username;
-	uint32		m_FullUserIP;
-	CMD4Hash	m_UserHash;
-	bool		m_HasValidHash;
-	uint16		m_nUDPPort;
-	uint8		m_byUDPVer;
-	uint8		m_bySourceExchange1Ver;
-	uint8		m_byAcceptCommentVer;
-	uint8		m_byExtendedRequestsVer;
-	uint8		m_clientSoft;
-	uint32		m_dwLastSourceRequest;
-	uint32		m_dwLastSourceAnswer;
-	uint32		m_dwLastAskedForSources;
-	int		m_iFileListRequested;
-	bool		m_bFriendSlot;
-	bool		m_bCommentDirty;
-	bool		m_bIsHybrid;
-	bool		m_bIsML;
-	bool		m_bSupportsPreview;
-	bool		m_bUnicodeSupport;
-	uint16		m_nKadPort;
-	bool		m_bMultiPacket;
-	ClientState	m_clientState;
-	CClientTCPSocket*	m_socket;
-	bool		m_fNeedOurPublicIP; // we requested our IP from this client
+	CNetworkAddress m_userAddress;
+	CNetworkAddress m_connectAddress;
+	bool m_dialingIPv6;
+	bool m_preserveIdentityOnHello;
+	CNetworkAddress m_preparedDialAddress;
+	CNetworkAddress m_dialledIPv6Address;
+	CNetworkAddress m_unansweredIPv6Address;
+	uint32 m_dwServerIP;
+	uint32 m_nUserIDHybrid;
+	uint16_t m_nUserPort;
+	int16 m_nServerPort;
+	uint32 m_nClientVersion;
+	//! Whether this connection has already been counted towards the peer's
+	//! session tally in its credit metadata. See ProcessHelloTypePacket.
+	bool m_metaSessionCounted = false;
+	uint64 m_lastUploadDisplayUpdate;
+	uint8 m_byEmuleVersion;
+	uint8 m_byDataCompVer;
+	bool m_bEmuleProtocol;
+	wxString m_Username;
+	uint32 m_FullUserIP;
+	// EC-delivered peer country (remote GUI only; #439). See the accessors.
+	wxString m_countryCode;
+	bool m_countryFromCore = false;
+	CMD4Hash m_UserHash;
+	bool m_HasValidHash;
+	uint16 m_nUDPPort;
+	uint8 m_byUDPVer;
+	uint8 m_bySourceExchange1Ver;
+	uint8 m_byAcceptCommentVer;
+	uint8 m_byExtendedRequestsVer;
+	uint8 m_clientSoft;
+	uint64 m_dwLastSourceRequest;
+	uint64 m_dwLastSourceAnswer;
+	uint64 m_dwLastAskedForSources;
+	uint32 m_browseSearchId;
+	//! See IsBrowseEcInitiated.
+	bool m_browseEcInitiated;
+	//! See PinBrowseSearchId: an ID pinned for the next browse, not yet used.
+	bool m_browsePinned;
+	bool m_bFriendSlot;
+	bool m_bCommentDirty;
+	bool m_bIsHybrid;
+	bool m_bIsML;
+	bool m_bSupportsPreview;
+	bool m_bUnicodeSupport;
+	uint16 m_nKadPort;
+	bool m_bMultiPacket;
+	ClientState m_clientState;
+	CClientTCPSocket *m_socket;
+	bool m_fNeedOurPublicIP; // we requested our IP from this client
 
 	// Kry - Secure User Ident import
-	ESecureIdentState	m_SecureIdentState;
-	uint8		m_byInfopacketsReceived;		// have we received the edonkeyprot and emuleprot packet already (see InfoPacketsReceived() )
-	uint32		m_dwLastSignatureIP;
-	uint8		m_bySupportSecIdent;
+	ESecureIdentState m_SecureIdentState;
+	uint8 m_byInfopacketsReceived; // have we received the edonkeyprot and emuleprot packet already (see
+				       // InfoPacketsReceived() )
+	CNetworkAddress m_lastSignatureAddress;
+	bool m_hasReceivedSignature;
+	uint8 m_bySupportSecIdent;
 
-	uint32		m_byCompatibleClient;
-	std::list<CPacket*>	m_WaitingPackets_list;
-	uint32		m_lastRefreshedDLDisplay;
+	uint32 m_byCompatibleClient;
+	std::list<CPacket *> m_WaitingPackets_list;
+	uint64 m_lastRefreshedDLDisplay;
 
-	//upload
+	// upload
 	uint32 CalculateScoreInternal();
 
-	uint8		m_nUploadState;
-	uint32		m_dwUploadTime;
-	uint32		m_cAsked;
-	uint32		m_dwLastUpRequest;
-	uint32		m_nCurSessionUp;
-	uint16		m_nUpPartCount;
-	CMD4Hash	m_requpfileid;
-	uint16		m_nUpCompleteSourcesCount;
-	uint32		m_score;
-	uint16		m_waitingPosition;
+	uint8 m_nUploadState;
+	uint64 m_dwUploadTime;
+	uint32 m_cAsked;
+	uint64 m_dwLastUpRequest;
+	uint64 m_nCurSessionUp;
+	uint16 m_nUpPartCount;
+	CMD4Hash m_requpfileid;
+	uint16 m_nUpCompleteSourcesCount;
+	uint32 m_score;
+	uint16 m_waitingPosition;
 
-	//! This vector contains the availability of parts for the file that the user
-	//! is requesting. When changing it, be sure to call CKnownFile::UpdatePartsFrequency
-	//! so that the files know the actual availability of parts.
-	BitVector	m_upPartStatus;
-	uint16		m_lastPartAsked;
-	wxString	m_strModVersion;
+	//! Availability of parts for the file the user is requesting. After changing it, call
+	//! CKnownFile::UpdatePartsFrequency so the files know the real availability.
+	BitVector m_upPartStatus;
+	uint16 m_lastPartAsked;
+	wxString m_strModVersion;
 
-	std::list<Requested_Block_Struct*>	m_BlockRequests_queue;
-	std::list<Requested_Block_Struct*>	m_DoneBlocks_list;
-	wxMutex								m_blockListLock;	// protects m_BlockRequests_queue, m_DoneBlocks_list, m_addedPayloadQueueSession
-	bool		m_bDisableCompression = false;
-	bool		m_bIOError = false;
+	std::list<Requested_Block_Struct *> m_BlockRequests_queue;
+	std::list<Requested_Block_Struct *> m_DoneBlocks_list;
+	wxMutex m_blockListLock; // protects m_BlockRequests_queue, m_DoneBlocks_list
+	// atomic: the disk I/O thread sets them, the main thread reads and resets them
+	std::atomic<bool> m_bDisableCompression{ false };
+	std::atomic<bool> m_bIOError{ false };
 
-	friend class CUploadDiskIOThread;	// disk I/O thread needs direct access to block queues and session counters
-	friend class CUploadQueue;			// upload queue needs access to m_bIOError
+	friend class CUploadDiskIOThread; // disk I/O thread needs direct access to block queues and session
+					  // counters
+	friend class CUploadQueue;        // upload queue needs access to m_bIOError
 
-	//download
-	bool		m_bRemoteQueueFull;
-	uint8		m_nDownloadState;
-	uint16		m_nPartCount;
-	uint32		m_dwLastAskedTime;
-	wxString	m_clientFilename;
-	uint64		m_nTransferredDown;
-	uint16		m_lastDownloadingPart;   // last Part that was downloading
-	uint16		m_cShowDR;
-	uint32		m_dwLastBlockReceived;
-	uint16		m_nRemoteQueueRank;
-	uint16		m_nOldRemoteQueueRank;
-	bool		m_bCompleteSource;
-	bool		m_bReaskPending;
-	bool		m_bUDPPending;
-	bool		m_bHashsetRequested;
+	// download
+	bool m_bRemoteQueueFull;
+	uint8 m_nDownloadState;
+	uint16 m_nPartCount;
+	uint64 m_dwLastAskedTime;
+#ifdef AMULE_UTP_TRANSPORT
+	bool m_fileRequestLostToSocketSwap = false;
+#endif
+#ifdef AMULE_QUIC_TRANSPORT
+	bool m_skipQuicDial = false;
+#endif
+	uint64 m_lastPacedRequest; // last OP_STARTUPLOADREQ, OP_REASKFILEPING or OP_AICHREQUEST sent
+	wxString m_clientFilename;
+	uint64 m_nTransferredDown;
+	uint16 m_lastDownloadingPart; // last Part that was downloading
+	uint64 m_dwLastBlockReceived;
+	uint16 m_nRemoteQueueRank;
+	uint16 m_nOldRemoteQueueRank;
+	bool m_bCompleteSource;
+	bool m_bReaskPending;
+	bool m_bUDPPending;
+	bool m_bHashsetRequested;
 
-	std::list<Pending_Block_Struct*>	m_PendingBlocks_list;
-	std::list<Requested_Block_Struct*>	m_DownloadBlocks_list;
+	bool m_writeBufferBlocked = false;
+	std::list<Pending_Block_Struct *> m_PendingBlocks_list;
+	std::list<Requested_Block_Struct *> m_DownloadBlocks_list;
 
 	// download speed calculation
-	float		kBpsDown;
-	uint32		msReceivedPrev;
-	uint32		bytesReceivedCycle;
+	float kBpsDown;
+	uint64 msReceivedPrev;
+	uint32 bytesReceivedCycle;
 	// chat
-	wxString	m_strComment;
-	uint8		m_byChatstate;
-	uint8		m_nChatCaptchaState;
-	uint8		m_cCaptchasSent;
-	int8		m_iRating;
-	uint8		m_cMessagesReceived;		// count of chatmessages he sent to me
-	uint8		m_cMessagesSent;			// count of chatmessages I sent to him
-	wxString	m_strCaptchaChallenge;
-	wxString	m_strCaptchaPendingMsg;
+	wxString m_strComment;
+	uint8 m_byChatstate;
+	uint8 m_nChatCaptchaState;
+	uint32 m_chatCaptchaId = 0;
+	uint8 m_cCaptchasSent;
+	int8 m_iRating;
+	uint8 m_cMessagesReceived; // count of chatmessages he sent to me
+	uint8 m_cMessagesSent;     // count of chatmessages I sent to him
+	wxString m_strCaptchaChallenge;
+	wxString m_strCaptchaPendingMsg;
 
-	unsigned int
-		m_fHashsetRequesting : 1, // we have sent a hashset request to this client
-		m_fNoViewSharedFiles : 1, // client has disabled the 'View Shared Files' feature,
-					  // if this flag is not set, we just know that we don't know
-					  // for sure if it is enabled
-		m_fSupportsPreview   : 1,
-		m_fIsSpammer	     : 1,
-		m_fSentCancelTransfer: 1, // we have sent an OP_CANCELTRANSFER in the current connection
-		m_fSharedDirectories : 1, // client supports OP_ASKSHAREDIRS opcodes
-		m_fSupportsAICH      : 3,
-		m_fAICHRequested     : 1,
-		m_fSupportsLargeFiles: 1,
-		m_fSentOutOfPartReqs : 1,
-		m_fExtMultiPacket    : 1,
-		m_fRequestsCryptLayer: 1,
-		m_fSupportsCryptLayer: 1,
-		m_fRequiresCryptLayer: 1,
-		m_fSupportsSourceEx2 : 1,
-		m_fSupportsCaptcha   : 1,
-		m_fDirectUDPCallback : 1;
+	unsigned int m_fHashsetRequesting : 1, // we have sent a hashset request to this client
+		m_fNoViewSharedFiles : 1,      // client has disabled the 'View Shared Files' feature,
+					       // if this flag is not set, we just know that we don't know
+					       // for sure if it is enabled
+		m_fSupportsPreview : 1, m_fIsSpammer : 1,
+		m_fSentCancelTransfer : 1, // we have sent an OP_CANCELTRANSFER in the current connection
+		m_fSharedDirectories : 1,  // client supports OP_ASKSHAREDIRS opcodes
+		m_fSupportsAICH : 3, m_fAICHRequested : 1, m_fSupportsLargeFiles : 1,
+		m_fSentOutOfPartReqs : 1, m_fExtMultiPacket : 1, m_fRequestsCryptLayer : 1,
+		m_fSupportsCryptLayer : 1, m_fRequiresCryptLayer : 1, m_fSupportsSourceEx2 : 1,
+		m_fSupportsCaptcha : 1, m_fDirectUDPCallback : 1;
 
-	unsigned int
-		m_fOsInfoSupport : 1,
-		m_fValueBasedTypeTags : 1;
+	unsigned int m_fOsInfoSupport : 1;
 
 	/* Razor 1a - Modif by MikaelB */
 
-	bool		m_bHelloAnswerPending;
+	bool m_bHelloAnswerPending;
 
-	//! This vector contains the availability of parts for the file we requested
-	//! from this user. When changing it, be sure to call CPartFile::UpdatePartsFrequency
-	//! so that the files know the actual availability of parts.
-	BitVector	m_downPartStatus;
+	//! Availability of parts for the file we requested from this user. After changing it, call
+	//! CPartFile::UpdatePartsFrequency so the files know the real availability.
+	BitVector m_downPartStatus;
 
-	CAICHHash*	m_pReqFileAICHHash;
+	CAICHHash *m_pReqFileAICHHash;
 
-	ESourceFrom	m_nSourceFrom;
+	ESourceFrom m_nSourceFrom;
 
 	/* Kad Stuff */
-	uint8_t		m_achBuddyID[16];
-	bool		m_bBuddyIDValid;
-	uint32		m_nBuddyIP;
-	uint16		m_nBuddyPort;
+	uint8_t m_achBuddyID[16];
+	bool m_bBuddyIDValid;
+	// KADEMLIA_CALLBACK_REQ reads the published buddy hash as a pre-fix aMule wrote it (#1835).
+	bool m_bBuddyIdUseAmuleLayout = false;
+	// A KADEMLIA_CALLBACK_REQ was sent and the source has not called back since.
+	bool m_bBuddyCallbackUnanswered = false;
+	uint32 m_nBuddyIP;
+	uint16 m_nBuddyPort;
 
-	EKadState	m_nKadState;
+	EKadState m_nKadState;
 
-	uint8		m_byKadVersion;
-	uint32		m_dwLastBuddyPingPongTime;
-	uint32_t	m_dwDirectCallbackTimeout;
+	uint8 m_byKadVersion;
+
+	/* eMuleAI vendor capabilities, parsed from the CT_MOD_* hello tags */
+	CPeerCapabilities m_modCapabilities;
+	uint8_t m_modIPv6[16];
+	uint8_t m_servingBuddyIPv6[16];
+	bool m_hasModIPv6;
+	bool m_hasServingBuddyIPv6;
+#ifdef ENABLE_IPV6
+	bool m_pendingIPv6Change;
+	bool m_ipv6ChangeHelloComplete;
+#endif
+
+	Kademlia::CBuddyLiveness m_buddyLiveness;
+	uint64_t m_dwDirectCallbackTimeout;
 
 	//! This keeps track of aggressive requests for files.
-	uint16		m_Aggressiveness;
+	uint16 m_Aggressiveness;
 	//! This tracks the time of the last time since a file was requested
-	uint32		m_LastFileRequest;
+	uint64 m_LastFileRequest;
 
-	bool		m_OSInfo_sent;
+	bool m_OSInfo_sent;
 
-	wxString	m_clientSoftString;	/* software name */
-	wxString	m_clientVerString;	/* version + optional mod name */
-	wxString	m_clientVersionString;	/* version string */
-	wxString	m_fullClientVerString;	/* full info string */
-	wxString	m_sClientOSInfo;
-	wxString	m_pendingMessage;
+	wxString m_clientSoftString;    /* software name */
+	wxString m_clientVerString;     /* version + optional mod name */
+	wxString m_clientVersionString; /* version string */
+	wxString m_fullClientVerString; /* full info string */
+	wxString m_sClientOSInfo;
+	wxString m_pendingMessage;
 
-	int		SecIdentSupRec;
+	int SecIdentSupRec;
 
-	CKnownFile*	m_uploadingfile;
-
-	uint8		m_MaxBlockRequests;
+	CKnownFile *m_uploadingfile;
 
 	// needed for stats
-	uint32		m_lastClientSoft;
-	uint32		m_lastClientVersion;
-	wxString	m_lastOSInfo;
-
-	/* For buddies timeout */
-	uint32		m_nCreationTime;
+	uint32 m_lastClientSoft;
+	uint32 m_lastClientVersion;
+	wxString m_lastOSInfo;
 
 	/* Calculation of last average speed */
-	uint32		m_lastaverage;
-	uint32		m_last_block_start;
+	uint32 m_lastaverage;
+	uint64 m_last_block_start;
+	uint64 m_minRTT; // smoothed floor (ms) of measured request->first-byte round-trips from this
+			 // source; 0 = not yet measured. Drives the BDP-adaptive request depth.
 
 	/* Save the encryption status for display when disconnected */
-	bool		m_hasbeenobfuscatinglately;
+	bool m_hasbeenobfuscatinglately;
 
-	/* Kry - Debug thing. Clients created just to check their data
-	   have this string set to the reason we want to check them.
-	   Obviously, once checked, we disconnect them. Take that, sucker.
-	   This debug code is just for me I'm afraid. */
+	/* Kry - debug aid: clients created only to check their data carry the reason here, and are
+	   disconnected once checked. */
 #ifdef __DEBUG__
-	wxString	connection_reason;
+	wxString connection_reason;
 #endif
 };
 
-
-#define	MAKE_CLIENT_VERSION(mjr, min, upd) \
-	((uint32)(mjr)*100U*10U*100U + (uint32)(min)*100U*10U + (uint32)(upd)*100U)
-
+#define MAKE_CLIENT_VERSION(mjr, min, upd) \
+	((uint32)(mjr) * 100U * 10U * 100U + (uint32)(min) * 100U * 10U + (uint32)(upd) * 100U)
 
 #endif // UPDOWNCLIENT_H
 // File_checked_for_headers

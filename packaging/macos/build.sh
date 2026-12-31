@@ -60,7 +60,9 @@ build() {
     # can find Homebrew headers.
     export CPATH="${BREW_PREFIX}/include"
     export LIBRARY_PATH="${BREW_PREFIX}/lib"
-    export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:$(brew --prefix gd)/lib/pkgconfig:$(brew --prefix libupnp)/lib/pkgconfig:$(brew --prefix gettext)/lib/pkgconfig"
+    # LIBGD_PREFIX: a libgd built without Homebrew's codec dependencies (see
+    # packaging.yml); local builds use the gd keg.
+    export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${LIBGD_PREFIX:-$(brew --prefix gd)}/lib/pkgconfig:$(brew --prefix libupnp)/lib/pkgconfig:$(brew --prefix gettext)/lib/pkgconfig"
     export PATH="$(brew --prefix gettext)/bin:${PATH}"
 
     # MACOS_ARCHITECTURES empty → native arch (whatever Homebrew
@@ -79,8 +81,13 @@ build() {
         -DBUILD_REMOTEGUI=YES \
         -DBUILD_DAEMON=YES \
         -DBUILD_AMULECMD=YES \
+        -DBUILD_AMULEAPI=YES \
         -DBUILD_ED2K=YES \
         -DBUILD_WEBSERVER=YES \
+        -DBUILD_CAS=YES \
+        -DBUILD_WXCAS=YES \
+        -DBUILD_ALC=YES \
+        -DBUILD_ALCC=YES \
         -DBUILD_TESTING=NO \
         -DENABLE_NLS=YES \
         -DENABLE_UPNP=YES \
@@ -99,24 +106,52 @@ build() {
         bundle_dylibs "${GUI_BUNDLE}"
     fi
 
-    # Copy CLI binaries into aMule.app/Contents/MacOS so users have a
-    # single .app to install. amule.app/Contents/MacOS/aMule is the
-    # GUI entry point; others (amuled, amulecmd, amuleweb, ed2k) are
-    # next to it and runnable via `aMule.app/Contents/MacOS/amuled …`
-    # from a terminal.
-    echo "==> Copying CLI binaries into aMule.app"
-    for bin in amuled amulecmd amuleweb ed2k; do
-        local src="${BUILD_DIR}/src/${bin}"
+    # Copy auxiliary binaries into aMule.app/Contents/MacOS so users have
+    # a single .app to install. amule.app/Contents/MacOS/aMule is the
+    # GUI entry point; the rest are runnable from a terminal via
+    # `aMule.app/Contents/MacOS/<name>`.
+    #
+    # Includes the four GUI/CLI utility tools (cas, wxcas, alc, alcc)
+    # that ship in src/utils/ — they're built when BUILD_CAS/BUILD_WXCAS/
+    # BUILD_ALC/BUILD_ALCC are set on the cmake configure above.  Their
+    # sources live under src/utils/<tool>/[src/]<tool>, hence the explicit
+    # path list rather than the previous flat src/<bin> assumption.
+    echo "==> Copying auxiliary binaries into aMule.app"
+    local bin_paths=(
+        src/amuled
+        src/amulecmd
+        src/webserver/src/amuleweb
+        src/webapi/amuleapi
+        src/ed2k
+        src/utils/cas/cas
+        src/utils/wxCas/src/wxcas
+        src/utils/aLinkCreator/src/alc
+        src/utils/aLinkCreator/src/alcc
+    )
+    for bin_path in "${bin_paths[@]}"; do
+        local bin
+        bin="$(basename "${bin_path}")"
+        local src="${BUILD_DIR}/${bin_path}"
         if [[ -x "${src}" ]]; then
             cp -f "${src}" "${APP_BUNDLE}/Contents/MacOS/${bin}"
             # Bundle their dylib deps too — they may pull in libs that
-            # aMule itself doesn't (e.g. amulecmd → libreadline).
+            # aMule itself doesn't (e.g. amulecmd → libreadline,
+            # cas/wxcas/alc/alcc → libgd).
             dylibbundler -of -b -cd \
                 -x "${APP_BUNDLE}/Contents/MacOS/${bin}" \
                 -d "${APP_BUNDLE}/Contents/libs/" \
                 -p "@executable_path/../libs/" >/dev/null
         fi
     done
+    # cas's default casrc points at its image and HTML template here.
+    if [[ -x "${APP_BUNDLE}/Contents/MacOS/cas" ]]; then
+        mkdir -p "${APP_BUNDLE}/Contents/Resources/cas"
+        cp -f "${REPO_ROOT}/src/utils/cas/stat.png" "${REPO_ROOT}/src/utils/cas/tmp.html" \
+            "${APP_BUNDLE}/Contents/Resources/cas/"
+    fi
+
+    collect_licenses "${APP_BUNDLE}"
+    [[ -d "${GUI_BUNDLE}" ]] && collect_licenses "${GUI_BUNDLE}"
 
     echo "==> Producing .dmg"
     make_dmg
@@ -135,6 +170,57 @@ bundle_dylibs() {
         -p "@executable_path/../libs/"
 }
 
+# Copy the license files Homebrew keeps in each keg root into
+# Contents/Resources/licenses/<formula>: one per bundled dylib, plus the
+# formulae built in statically or header-only.
+collect_licenses() {
+    local app="$1"
+    local dest="${app}/Contents/Resources/licenses"
+    rm -rf "${dest}"
+    mkdir -p "${dest}"
+
+    local formulae=(boost cryptopp) lib keg
+    for lib in "${app}"/Contents/libs/*.dylib; do
+        if [[ -n "${LIBGD_PREFIX:-}" && -e "${LIBGD_PREFIX}/lib/$(basename "${lib}")" ]]; then
+            mkdir -p "${dest}/libgd"
+            cp -f "${LIBGD_PREFIX}"/share/licenses/libgd/* "${dest}/libgd/"
+            continue
+        fi
+        keg=$(find "${BREW_PREFIX}/Cellar" -path "*/lib/$(basename "${lib}")" -print -quit)
+        if [[ -z "${keg}" ]]; then
+            echo "warning: no keg holds $(basename "${lib}")" >&2
+            continue
+        fi
+        keg=${keg#"${BREW_PREFIX}/Cellar/"}
+        formulae+=("${keg%%/*}")
+    done
+
+    local formula root file missing=()
+    for formula in $(printf '%s\n' "${formulae[@]}" | sort -u); do
+        root=$(brew --prefix "${formula}")
+        local files=()
+        shopt -s nocaseglob
+        for file in "${root}"/{LICENSE,LICENCE,COPYING,COPYRIGHT,NOTICE}*; do
+            [[ -f "${file}" ]] && files+=("${file}")
+        done
+        shopt -u nocaseglob
+        # Some kegs keep no license file; use the copy in packaging/licenses.
+        if [[ ${#files[@]} -eq 0 && -d "${REPO_ROOT}/packaging/licenses/${formula}" ]]; then
+            files=("${REPO_ROOT}/packaging/licenses/${formula}"/*)
+        fi
+        if [[ ${#files[@]} -eq 0 ]]; then
+            missing+=("${formula}")
+            continue
+        fi
+        mkdir -p "${dest}/${formula}"
+        cp -f "${files[@]}" "${dest}/${formula}/"
+    done
+    echo "==> Collected licenses for $(ls "${dest}" | wc -l | tr -d ' ') formulae in $(basename "${app}")"
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "warning: no license files in the kegs of: ${missing[*]}" >&2
+    fi
+}
+
 make_dmg() {
     local stage="${BUILD_DIR}/dmg-stage"
     rm -rf "${stage}"
@@ -147,12 +233,7 @@ make_dmg() {
     ln -s /Applications "${stage}/Applications"
 
     local out="${DIST_DIR}/aMule-${VERSION}-macOS.dmg"
-    rm -f "${out}"
-    hdiutil create \
-        -volname "aMule ${VERSION}" \
-        -srcfolder "${stage}" \
-        -ov -format UDZO \
-        "${out}"
+    "${SCRIPT_DIR}/create-dmg.sh" "aMule ${VERSION}" "${stage}" "${out}"
 
     echo "==> Produced ${out}"
 }

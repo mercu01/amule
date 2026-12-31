@@ -3,7 +3,7 @@
 //
 // Parts of this file are based on work from pan One (http://home-3.tiscali.nl/~meost/pms/)
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -25,8 +25,10 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
+#include <algorithm>   // std::remove_if
+#include "KnownFile.h" // Do_not_auto_remove
 
-#include "KnownFile.h"		// Do_not_auto_remove
+#include "CompleteSourcesThrottle.h" // CompleteSourcesNeedRecompute
 
 #include <protocol/kad/Constants.h>
 #include <protocol/ed2k/Client2Client/TCP.h>
@@ -37,39 +39,58 @@
 #include <wx/config.h>
 
 #ifdef CLIENT_GUI
-#include "UpDownClientEC.h"	// Needed for CUpDownClient
+#include "UpDownClientEC.h" // Needed for CUpDownClient
 #else
-#include "updownclient.h"	// Needed for CUpDownClient
+#include "updownclient.h" // Needed for CUpDownClient
 #endif
 
-#include "MemFile.h"		// Needed for CMemFile
-#include "Packet.h"		// Needed for CPacket
-#include "Preferences.h"	// Needed for CPreferences
-#include "KnownFileList.h"	// Needed for CKnownFileList
-#include "amule.h"		// Needed for theApp
-#include "PartFile.h"		// Needed for SavePartFile
-#include "ClientList.h"	// Needed for clientlist (buddy support)
+#include "MemFile.h"          // Needed for CMemFile
+#include "PartStatusWriter.h" // Needed for WriteCompleteFilePartStatus
+#include "UploadQueue.h"      // Needed for CUploadQueue (EndCorruptUploadSessions)
+#include "Packet.h"           // Needed for CPacket
+#include "Preferences.h"      // Needed for CPreferences
+#include "KnownFileList.h"    // Needed for CKnownFileList
+#include "amule.h"            // Needed for theApp
+#include "PartFile.h"         // Needed for SavePartFile
+#include "ClientList.h"       // Needed for clientlist (buddy support)
 #include "Logger.h"
-#include "ScopedPtr.h"		// Needed for CScopedArray and CScopedPtr
-#include "GuiEvents.h"		// Needed for Notify_*
-#include "SearchFile.h"		// Needed for CSearchFile
-#include "FileArea.h"		// Needed for CFileArea
-#include "FileAutoClose.h"	// Needed for CFileAutoClose
-#include "Server.h"			// Needed for CServer
+#include "ScopedPtr.h"     // Needed for CScopedArray and CScopedPtr
+#include "GuiEvents.h"     // Needed for Notify_*
+#include "SearchFile.h"    // Needed for CSearchFile
+#include "FileArea.h"      // Needed for CFileArea
+#include "FileAutoClose.h" // Needed for CFileAutoClose
+#include "Server.h"        // Needed for CServer
 
-#include "CryptoPP_Inc.h"       // Needed for MD4
+#include "CryptoPP_Inc.h" // Needed for MD4
 
 #include <common/Format.h>
 
+#ifndef CLIENT_GUI
+#include "kademlia/kademlia/Kademlia.h"      // Needed for CKademlia (Kad state)
+#include "kademlia/kademlia/Search.h"        // Needed for CSearch::NOTES
+#include "kademlia/kademlia/SearchManager.h" // Needed for CSearchManager::PrepareLookup
+#include "kademlia/kademlia/Entry.h"         // Needed for Kademlia::CEntry (Kad notes)
+#include "DownloadQueue.h"                   // Needed for downloadqueue lookup
+#include "SearchList.h"                      // Needed for searchlist lookup
+#include "NetworkFunctions.h"                // Needed for Uint32toStringIP (Kad note author)
+#include <tags/FileTags.h>                   // Needed for TAG_FILERATING / TAG_DESCRIPTION
+#include "Statistics.h"                      // Needed for theStats::GetUptimeMillis
+#include "ThreadTasks.h"                     // Needed for CThreadScheduler and CVerifyLocalDataTask
+
+#include "KadCallbackPolicy.h" // Needed for CanPublishSource
+#include "SharedFileList.h"    // Needed for CSharedFileList::CurrentKadPublishFacts
+#endif
+
 CFileStatistic::CFileStatistic(CKnownFile *parent)
-	: fileParent(parent),
-	  requested(0),
-	  transferred(0),
-	  accepted(0),
-	  alltimerequested(0),
-	  alltimetransferred(0),
-	  alltimeaccepted(0)
-{}
+: fileParent(parent)
+, requested(0)
+, transferred(0)
+, accepted(0)
+, alltimerequested(0)
+, alltimetransferred(0)
+, alltimeaccepted(0)
+{
+}
 
 #ifndef CLIENT_GUI
 
@@ -79,7 +100,10 @@ void CFileStatistic::AddRequest()
 	alltimerequested++;
 	theApp->knownfiles->requested++;
 	if (fileParent && fileParent->IsPartFile()) {
-		static_cast<CPartFile*>(fileParent)->MarkStatsDirty();
+		static_cast<CPartFile *>(fileParent)->MarkStatsDirty();
+	}
+	if (fileParent) {
+		fileParent->MarkECChanged();
 	}
 	theApp->sharedfiles->UpdateItem(fileParent);
 }
@@ -90,7 +114,10 @@ void CFileStatistic::AddAccepted()
 	alltimeaccepted++;
 	theApp->knownfiles->accepted++;
 	if (fileParent && fileParent->IsPartFile()) {
-		static_cast<CPartFile*>(fileParent)->MarkStatsDirty();
+		static_cast<CPartFile *>(fileParent)->MarkStatsDirty();
+	}
+	if (fileParent) {
+		fileParent->MarkECChanged();
 	}
 	theApp->sharedfiles->UpdateItem(fileParent);
 }
@@ -101,166 +128,67 @@ void CFileStatistic::AddTransferred(uint64 bytes)
 	alltimetransferred += bytes;
 	theApp->knownfiles->transferred += bytes;
 	if (fileParent && fileParent->IsPartFile()) {
-		static_cast<CPartFile*>(fileParent)->MarkStatsDirty();
+		static_cast<CPartFile *>(fileParent)->MarkStatsDirty();
+	}
+	if (fileParent) {
+		// Upload-activity stamp (#466), the upload-side analogue of m_lastDateChanged. Here
+		// because this is the only point where sent bytes are attributed to the file.
+		fileParent->SetLastUpload(time(nullptr));
+		fileParent->MarkECChanged();
 	}
 	theApp->sharedfiles->UpdateItem(fileParent);
 }
 
 #endif // CLIENT_GUI
 
+/* Static storage for the process-wide EC change generation counter.
+ * See `CKnownFile::MarkECChanged()` doc in KnownFile.h. */
+std::atomic<uint64> CKnownFile::s_globalEcGen{ 0 };
 
-/* Abstract File (base class)*/
-
-CAbstractFile::CAbstractFile()
-	: m_iRating(0),
-	  m_hasComment(false),
-	  m_iUserRating(0),
-	  m_nFileSize(0)
-{}
-
-
-CAbstractFile::CAbstractFile(const CAbstractFile& other)
-	: m_abyFileHash(other.m_abyFileHash),
-	  m_strComment(other.m_strComment),
-	  m_iRating(other.m_iRating),
-	  m_hasComment(other.m_hasComment),
-	  m_iUserRating(other.m_iUserRating),
-	  m_taglist(other.m_taglist),
-	  m_kadNotes(),
-	  m_nFileSize(other.m_nFileSize),
-	  m_fileName(other.m_fileName)
+uint32 CKnownFile::GetMetaDataVer() const
 {
-/* // TODO: Currently it's not safe to duplicate the entries, but isn't needed either.
-	CKadEntryPtrList::const_iterator it = other.m_kadNotes.begin();
-	for (; it != other.m_kadNotes.end(); ++it) {
-		m_kadNotes.push_back(new Kademlia::CEntry(**it));
-	}
-*/
-}
-
-
-void CAbstractFile::SetFileName(const CPath& fileName)
-{
-	m_fileName = fileName;
-}
-
-uint32 CAbstractFile::GetIntTagValue(uint8 tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if (((*it).GetNameID() == tagname) && (*it).IsInt()) {
-			return (*it).GetInt();
+	// Derived from tag presence, with no separate m_uMetaDataVer field.
+	//
+	// ANY FT_MEDIA_* tag counts, not FT_MEDIA_LENGTH alone. The length-only test rested on a
+	// false premise -- that a successful probe always yields a duration. MediaProbe succeeds on
+	// a duration OR a codec, so a file ffprobe can identify but not time gets a codec and no
+	// length. That left the four consumers of this predicate disagreeing: the ed2k publisher
+	// checks each tag individually and advertised the codec to every peer, while Kad, EC and
+	// the file-detail dialog reported no metadata at all. It also drives the "already probed"
+	// gate in CSharedFileList, so those files were re-probed on every startup, forever.
+	//
+	// One pass over m_taglist rather than six Get*TagValue calls, each scanning it end to end:
+	// this runs per file per EC update, and the worst case is the common one -- a non-media
+	// file matches nothing.
+	for (const CTag &tag : m_taglist) {
+		switch (tag.GetNameID()) {
+		case FT_MEDIA_LENGTH:
+		case FT_MEDIA_BITRATE:
+			if (tag.IsInt() && tag.GetInt() > 0) {
+				return 1;
+			}
+			break;
+		case FT_MEDIA_CODEC:
+		case FT_MEDIA_ARTIST:
+		case FT_MEDIA_ALBUM:
+		case FT_MEDIA_TITLE:
+			if (tag.IsStr() && !tag.GetStr().IsEmpty()) {
+				return 1;
+			}
+			break;
+		default:
+			break;
 		}
 	}
 	return 0;
 }
 
-bool CAbstractFile::GetIntTagValue(uint8 tagname, uint32& ruValue) const
+void CKnownFile::MarkECChanged()
 {
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if (((*it).GetNameID() == tagname) && (*it).IsInt()){
-			ruValue = (*it).GetInt();
-			return true;
-		}
-	}
-	return false;
-}
-
-uint32 CAbstractFile::GetIntTagValue(const wxString& tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).IsInt() && ((*it).GetName() == tagname)) {
-			return (*it).GetInt();
-		}
-	}
-	return 0;
-}
-
-const wxString& CAbstractFile::GetStrTagValue(uint8 tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).GetNameID() == tagname && (*it).IsStr()) {
-			return (*it).GetStr();
-		}
-	}
-	return EmptyString;
-}
-
-const wxString& CAbstractFile::GetStrTagValue(const wxString& tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).IsStr() && ((*it).GetName() == tagname)) {
-			return (*it).GetStr();
-		}
-	}
-	return EmptyString;
-}
-
-const CTag *CAbstractFile::GetTag(uint8 tagname, uint8 tagtype) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).GetNameID() == tagname && (*it).GetType() == tagtype) {
-			return &(*it);
-		}
-	}
-	return NULL;
-}
-
-const CTag *CAbstractFile::GetTag(const wxString& tagname, uint8 tagtype) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).GetType() == tagtype && (*it).GetName() == tagname) {
-			return &(*it);
-		}
-	}
-	return NULL;
-}
-
-const CTag *CAbstractFile::GetTag(uint8 tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).GetNameID() == tagname) {
-			return &(*it);
-		}
-	}
-	return NULL;
-}
-
-const CTag *CAbstractFile::GetTag(const wxString& tagname) const
-{
-	ArrayOfCTag::const_iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it){
-		if ((*it).GetName() == tagname) {
-			return &(*it);
-		}
-	}
-	return NULL;
-}
-
-void CAbstractFile::AddTagUnique(const CTag &rTag)
-{
-	ArrayOfCTag::iterator it = m_taglist.begin();
-	for (; it != m_taglist.end(); ++it) {
-		if ( ( ((*it).GetNameID() != 0 &&
-			(*it).GetNameID() == rTag.GetNameID()) ||
-		       (!(*it).GetName().IsEmpty() &&
-			!rTag.GetName().IsEmpty() &&
-			(*it).GetName() == rTag.GetName()) ) &&
-		     (*it).GetType() == rTag.GetType())
-		{
-			it = m_taglist.erase(it);
-			m_taglist.insert(it, rTag);
-			return;
-		}
-	}
-	m_taglist.push_back(rTag);
+	// Single atomic pre-increment + atomic store. Generation values ascend strictly across all
+	// files and threads; readers (Get_EC_Response_GetUpdate) compare against the highest gen
+	// they have already sent and ignore lesser ones.
+	m_ecGen.store(s_globalEcGen.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 #ifndef CLIENT_GUI
@@ -268,43 +196,79 @@ void CAbstractFile::AddNote(Kademlia::CEntry *pEntry)
 {
 	CKadEntryPtrList::iterator it = m_kadNotes.begin();
 	for (; it != m_kadNotes.end(); ++it) {
-		Kademlia::CEntry* entry = *it;
-		if(entry->m_uIP == pEntry->m_uIP || entry->m_uSourceID == pEntry->m_uSourceID) {
+		Kademlia::CEntry *entry = *it;
+		if (entry->m_uIP == pEntry->m_uIP || entry->m_uSourceID == pEntry->m_uSourceID) {
 			delete pEntry;
 			return;
 		}
 	}
 	m_kadNotes.push_front(pEntry);
 }
-#else
-void CAbstractFile::AddNote(Kademlia::CEntry *)
+
+void CAbstractFile::GetKadNotesComments(FileRatingList &list) const
 {
+	// One entry per responding Kad node (stored by CSearch::ProcessResultNotes).
+	for (Kademlia::CEntry *entry : getNotes()) {
+		uint64_t rating = 0;
+		entry->GetIntTagValue(TAG_FILERATING, rating);
+		wxString comment = entry->GetStrTagValue(TAG_DESCRIPTION);
+		if (comment.IsEmpty() && rating == 0) {
+			continue;
+		}
+		wxString userName = entry->m_uIP ? Uint32toStringIP(entry->m_uIP) : wxString(_("Kad user"));
+		list.emplace_back(userName, entry->GetCommonFileName(), (sint16)rating, comment);
+	}
+}
+
+void CAbstractFile::GetRatingAndComments(FileRatingList &list) const
+{
+	// Base version: just the on-demand Kad notes, which is exactly what a search result
+	// carries. CPartFile overrides to prepend its connected-source comments.
+	list.clear();
+	GetKadNotesComments(list);
+}
+#else
+void CAbstractFile::AddNote(Kademlia::CEntry *) {}
+
+void CAbstractFile::GetKadNotesComments(FileRatingList &) const {}
+
+void CAbstractFile::GetRatingAndComments(FileRatingList &list) const
+{
+	// amulegui receives ratings/comments prebuilt over EC, cached in m_FileRatingList by the
+	// remote containers. One implementation serves downloads, shared files and search results.
+	list = m_FileRatingList;
 }
 #endif
 
+void CAbstractFile::GetShownRatingAndComments(FileRatingList &list) const
+{
+	GetRatingAndComments(list);
+	// amulegui receives the list already filtered by the core, with the core's current settings.
+#ifndef CLIENT_GUI
+	list.remove_if([](const SFileRating &entry) { return thePrefs::IsCommentFiltered(entry.Comment); });
+#endif
+}
 
 /* Known File */
 
 CKnownFile::CKnownFile()
-	: statistic(this)
+: statistic(this)
 {
 	Init();
 }
 
 CKnownFile::CKnownFile(uint32 ecid)
-	: CECID(ecid),
-	  statistic(this)
+: CECID(ecid)
+, statistic(this)
 {
 	Init();
 }
 
-
-//#warning Experimental: Construct a CKnownFile from a CSearchFile
+// #warning Experimental: Construct a CKnownFile from a CSearchFile
 CKnownFile::CKnownFile(const CSearchFile &searchFile)
-:
-	// This will copy the file hash
-	CAbstractFile(static_cast<const CAbstractFile &>(searchFile)),
-	statistic(this)
+: // This will copy the file hash
+	CAbstractFile(static_cast<const CAbstractFile &>(searchFile))
+, statistic(this)
 {
 	Init();
 
@@ -315,9 +279,14 @@ CKnownFile::CKnownFile(const CSearchFile &searchFile)
 	SetFileSize(searchFile.GetFileSize());
 }
 
-
 void CKnownFile::Init()
 {
+	// Stamp the EC generation immediately so a newly-constructed file is `> 0` from every
+	// existing connection's m_lastEcGenSeen. Without it the first INC_UPDATE cycle inside the
+	// 60 s backstop window after a file is added would skip it, its default-zero gen looking
+	// unchanged.
+	MarkECChanged();
+
 	m_showSources = false;
 	m_showPeers = false;
 	m_nCompleteSourcesTime = time(NULL);
@@ -333,24 +302,23 @@ void CKnownFile::Init()
 	m_lastPublishTimeKadSrc = 0;
 	m_lastPublishTimeKadNotes = 0;
 	m_lastBuddyIP = 0;
+	m_lastBuddyPort = 0;
 	m_lastDateChanged = 0;
-	// Sentinel "unknown": LoadFromFile fills this in from FT_LASTSEEN
-	// when present, else falls back to the file's own mtime
-	// (m_lastDateChanged) for migration -- so a known.met that
-	// predates this tag gets a useful aging signal on first save
-	// after upgrade rather than every record looking "fresh now"
-	// for the next TTL window. Fresh hashes (CHashingTask) bump
-	// this in CKnownFileList::Append's "newly added" branch.
+	m_lastUploadDatetime = 0;
+	m_dateShared = 0;
+	// Sentinel "unknown": LoadFromFile fills this from FT_LASTSEEN when present, else from the
+	// file's own mtime -- so a known.met predating the tag gets a useful aging signal on the
+	// first save after upgrade rather than every record looking "fresh now" for a TTL window.
+	// Fresh hashes bump this in CKnownFileList::Append.
 	m_lastSeen = 0;
 	m_bAutoUpPriority = thePrefs::GetNewAutoUp();
-	m_iUpPriority = ( m_bAutoUpPriority ) ? PR_HIGH : PR_NORMAL;
+	m_iUpPriority = (m_bAutoUpPriority) ? PR_HIGH : PR_NORMAL;
 	m_hashingProgress = 0;
 
 #ifndef CLIENT_GUI
 	m_pAICHHashSet = new CAICHHashSet(this);
 #endif
 }
-
 
 void CKnownFile::SetFileSize(uint64 nFileSize)
 {
@@ -359,54 +327,9 @@ void CKnownFile::SetFileSize(uint64 nFileSize)
 	m_pAICHHashSet->SetFileSize(nFileSize);
 #endif
 
-	// Examples of parthashs, hashsets and filehashs for different filesizes
-	// according the ed2k protocol
-	//----------------------------------------------------------------------
-	//
-	//File size: 3 bytes
-	//File hash: 2D55E87D0E21F49B9AD25F98531F3724
-	//Nr. hashs: 0
-	//
-	//
-	//File size: 1*PARTSIZE
-	//File hash: A72CA8DF7F07154E217C236C89C17619
-	//Nr. hashs: 2
-	//Hash[  0]: 4891ED2E5C9C49F442145A3A5F608299
-	//Hash[  1]: 31D6CFE0D16AE931B73C59D7E0C089C0	*special part hash*
-	//
-	//
-	//File size: 1*PARTSIZE + 1 byte
-	//File hash: 2F620AE9D462CBB6A59FE8401D2B3D23
-	//Nr. hashs: 2
-	//Hash[  0]: 121795F0BEDE02DDC7C5426D0995F53F
-	//Hash[  1]: C329E527945B8FE75B3C5E8826755747
-	//
-	//
-	//File size: 2*PARTSIZE
-	//File hash: A54C5E562D5E03CA7D77961EB9A745A4
-	//Nr. hashs: 3
-	//Hash[  0]: B3F5CE2A06BF403BFB9BFFF68BDDC4D9
-	//Hash[  1]: 509AA30C9EA8FC136B1159DF2F35B8A9
-	//Hash[  2]: 31D6CFE0D16AE931B73C59D7E0C089C0	*special part hash*
-	//
-	//
-	//File size: 3*PARTSIZE
-	//File hash: 5E249B96F9A46A18FC2489B005BF2667
-	//Nr. hashs: 4
-	//Hash[  0]: 5319896A2ECAD43BF17E2E3575278E72
-	//Hash[  1]: D86EF157D5E49C5ED502EDC15BB5F82B
-	//Hash[  2]: 10F2D5B1FCB95C0840519C58D708480F
-	//Hash[  3]: 31D6CFE0D16AE931B73C59D7E0C089C0	*special part hash*
-	//
-	//
-	//File size: 3*PARTSIZE + 1 byte
-	//File hash: 797ED552F34380CAFF8C958207E40355
-	//Nr. hashs: 4
-	//Hash[  0]: FC7FD02CCD6987DCF1421F4C0AF94FB8
-	//Hash[  1]: 2FE466AF8A7C06DA3365317B75A5ACFE
-	//Hash[  2]: 873D3BF52629F7C1527C6E8E473C1C30
-	//Hash[  3]: BCE50BEE7877BB07BB6FDA56BFE142FB
-	//
+	// Part hashes per the ed2k protocol. The boundary rule: a file whose size is an exact
+	// multiple of PARTSIZE carries one extra part hash, and that last one is always the MD4 of
+	// nothing, 31D6CFE0D16AE931B73C59D7E0C089C0 -- the *special part hash*.
 
 	// File size       Data parts      ED2K parts      ED2K part hashs
 	// ---------------------------------------------------------------
@@ -416,8 +339,8 @@ void CKnownFile::SetFileSize(uint64 nFileSize)
 	// PARTSIZE*2      2               3(!)            3(!)
 	// PARTSIZE*2+1    3               3               3
 
-	if (nFileSize == 0){
-		//wxFAIL; // Kry - Why commented out by lemonfan? it can never be 0
+	if (nFileSize == 0) {
+		// wxFAIL; // Kry - Why commented out by lemonfan? it can never be 0
 		m_iPartCount = 0;
 		m_iED2KPartCount = 0;
 		m_iED2KPartHashCount = 0;
@@ -445,42 +368,130 @@ void CKnownFile::SetFileSize(uint64 nFileSize)
 	}
 }
 
-
-void CKnownFile::AddUploadingClient(CUpDownClient* client)
+void CKnownFile::AddUploadingClient(CUpDownClient *client)
 {
 	m_ClientUploadList.insert(CCLIENTREF(client, "CKnownFile::AddUploadingClient m_ClientUploadList"));
 
 	SourceItemType type = UNAVAILABLE_SOURCE;
 	switch (client->GetUploadState()) {
-		case US_UPLOADING:
-		case US_ONUPLOADQUEUE:
-			type = AVAILABLE_SOURCE;
-			break;
-		default: {
-			// Any other state is UNAVAILABLE_SOURCE by default.
-		}
+	case US_UPLOADING:
+	case US_ONUPLOADQUEUE:
+		type = AVAILABLE_SOURCE;
+		break;
+	default: {
+		// Any other state is UNAVAILABLE_SOURCE by default.
+	}
 	}
 
-	Notify_SharedCtrlAddClient(this, CCLIENTREF(client, "CKnownFile::AddUploadingClient Notify_SharedCtrlAddClient"), type);
+	Notify_SharedCtrlAddClient(
+		this, CCLIENTREF(client, "CKnownFile::AddUploadingClient Notify_SharedCtrlAddClient"), type);
 
 	UpdateAutoUpPriority();
+	// GetQueuedCount() = m_ClientUploadList.size() -- exported via EC.
+	MarkECChanged();
 }
 
-
-void CKnownFile::RemoveUploadingClient(CUpDownClient* client)
+void CKnownFile::RemoveUploadingClient(CUpDownClient *client)
 {
 	if (m_ClientUploadList.erase(CCLIENTREF(client, ""))) {
 		Notify_SharedCtrlRemoveClient(client->ECID(), this);
 		UpdateAutoUpPriority();
+		MarkECChanged();
 	}
 }
 
+#ifndef CLIENT_GUI
+void CKnownFile::VerifyLocalData() const
+{
+	// The task snapshots this file, so the check reads this copy and its result is recorded on
+	// it -- not on whichever record a hash lookup would return for the same content.
+	if (IsPartFile()) {
+		AddLogLineN(CFormat(_("Verify Local Data: %s is still downloading, so it was not "
+				      "checked.")) %
+			    GetFileName());
+		return;
+	}
+	// Replace a queued automatic check so this explicit request runs at high priority
+	// and reports success. A running automatic check restarts as manual; an existing
+	// manual check keeps its progress.
+	CThreadScheduler::AddTask(new CVerifyLocalDataTask(this), CThreadScheduler::Overwrite::LowerPriority);
+}
+
+// Live upload activity summarised from m_ClientUploadList (issue #466). Core-only: the list is
+// populated on the daemon and amulegui receives the results over EC. The list holds uploading and
+// queued clients alike, so queued ones (datarate 0, state != US_UPLOADING) contribute nothing.
+uint32 CKnownFile::GetUploadDatarate() const
+{
+	uint64 total = 0;
+	for (const CClientRef &ref : m_ClientUploadList) {
+		total += ref.GetDisplayUploadDatarate();
+	}
+	return CDisplayRateCounter::ClampRate(total);
+}
+
+void CKnownFile::MaybeScheduleVerification()
+{
+	const uint32 days = thePrefs::GetSharedFileReverifyDays();
+	if (days == 0 || IsPartFile()) {
+		return;
+	}
+	const uint64 uptime = theStats::GetUptimeMillis();
+	const time_t now = time(nullptr);
+	if (now <= 0 ||
+		!m_autoVerifySchedule.IsDue(days, m_verifyResult.date, static_cast<uint64>(now), uptime)) {
+		return;
+	}
+	// Avoid even constructing a snapshot on every request while another check is pending.
+	// AddTaskIfNoneOfType rechecks under the scheduler lock before taking ownership.
+	if (!CThreadScheduler::HasTaskOfType("VerifyLocalData") &&
+		CThreadScheduler::AddTaskIfNoneOfType(
+			new CVerifyLocalDataTask(this, CVerifyLocalDataTask::Mode::Automatic))) {
+		m_autoVerifySchedule.OnQueued(uptime);
+	}
+}
+
+void CKnownFile::WritePartStatus(CMemFile *file)
+{
+	WriteCompleteFilePartStatus(*file, m_verifyResult, GetED2KPartCount());
+}
+
+void CKnownFile::EndCorruptUploadSessions()
+{
+	// Collected first: ending a session changes m_ClientUploadList. A session with nothing queued
+	// in a corrupt part keeps its slot, so a peer early in its session does not get an eMuleAI
+	// "upload faker" strike; it gets the new status at its next reask, or when it requests a
+	// corrupt part (AddReqBlock).
+	std::vector<CUpDownClient *> affected;
+	for (const CClientRef &ref : m_ClientUploadList) {
+		if (ref.GetUploadState() == US_UPLOADING &&
+			ref.GetClient()->HasQueuedBlockInCorruptPart(this)) {
+			affected.push_back(ref.GetClient());
+		}
+	}
+	for (CUpDownClient *client : affected) {
+		if (theApp->uploadqueue->RemoveFromUploadQueue(client)) {
+			client->EndUploadSessionWithStatus(this);
+		}
+	}
+}
+
+uint16 CKnownFile::GetTransferringClientCount() const
+{
+	uint16 count = 0;
+	for (const CClientRef &ref : m_ClientUploadList) {
+		if (ref.GetUploadState() == US_UPLOADING) {
+			++count;
+		}
+	}
+	return count;
+}
+#endif // ! CLIENT_GUI
 
 #ifdef CLIENT_GUI
 
 CKnownFile::CKnownFile(const CEC_SharedFile_Tag *tag)
-	: CECID(tag->ID()),
-	  statistic(this)
+: CECID(tag->ID())
+, statistic(this)
 {
 	Init();
 
@@ -488,55 +499,60 @@ CKnownFile::CKnownFile(const CEC_SharedFile_Tag *tag)
 	SetFileSize(tag->SizeFull());
 	m_AvailPartFrequency.insert(m_AvailPartFrequency.end(), m_iPartCount, 0);
 	m_queuedCount = 0;
+	m_uploadDatarateEC = 0;
+	m_transferringClientCountEC = 0;
 }
 
-CKnownFile::~CKnownFile()
-{}
+CKnownFile::~CKnownFile() {}
 
-void CKnownFile::UpdateAutoUpPriority()
-{}
-
+void CKnownFile::UpdateAutoUpPriority() {}
 
 #else // ! CLIENT_GUI
 
 CKnownFile::~CKnownFile()
 {
 	SourceSet::iterator it = m_ClientUploadList.begin();
-	for ( ; it != m_ClientUploadList.end(); ++it ) {
+	for (; it != m_ClientUploadList.end(); ++it) {
 		it->ClearUploadFileID();
 	}
 
 	delete m_pAICHHashSet;
 }
 
-
-void CKnownFile::SetFilePath(const CPath& filePath)
+void CKnownFile::SetFilePath(const CPath &filePath)
 {
+	// Only on a real change: MarkECChanged() below pushes the file into the next INC_UPDATE,
+	// and the shared-files walk re-stamps every known file on every reload (issue #1028).
+	if (m_filePath == filePath) {
+		return;
+	}
 	m_filePath = filePath;
+	// EC exports the path printable for non-partfiles (EC_TAG_KNOWNFILE_FILENAME).
+	MarkECChanged();
 }
 
-
 // needed for memfiles. its probably better to switch everything to CFile...
-bool CKnownFile::LoadHashsetFromFile(const CFileDataIO* file, bool checkhash)
+bool CKnownFile::LoadHashsetFromFile(const CFileDataIO *file, bool checkhash)
 {
 	CMD4Hash checkid = file->ReadHash();
 
+	// Read into a scratch list: a rejected hashset must leave the stored one untouched.
 	uint16 parts = file->ReadUInt16();
-	m_hashlist.clear();
-	for (uint16 i = 0; i < parts; ++i){
-		CMD4Hash cur_hash = file->ReadHash();
-		m_hashlist.push_back(cur_hash);
+	ArrayOfCMD4Hash hashlist;
+	for (uint16 i = 0; i < parts; ++i) {
+		hashlist.push_back(file->ReadHash());
 	}
 
 	// SLUGFILLER: SafeHash - always check for valid m_hashlist
-	if (!checkhash){
+	if (!checkhash) {
 		m_abyFileHash = checkid;
-		if (parts <= 1) {	// nothing to check
+		if (parts <= 1) { // nothing to check
+			m_hashlist = hashlist;
 			return true;
 		}
 	} else {
-		if ( m_abyFileHash != checkid ) {
-			return false;	// wrong file?
+		if (m_abyFileHash != checkid) {
+			return false; // wrong file?
 		} else {
 			if (parts != GetED2KPartHashCount()) {
 				return false;
@@ -545,170 +561,186 @@ bool CKnownFile::LoadHashsetFromFile(const CFileDataIO* file, bool checkhash)
 	}
 	// SLUGFILLER: SafeHash
 
-	// trust noone ;-)
-	// lol, useless comment but made me lmao
-	// wtf you guys are weird.
-
-	if (!m_hashlist.empty()) {
-		CreateHashFromHashlist(m_hashlist, &checkid);
+	if (!hashlist.empty()) {
+		CreateHashFromHashlist(hashlist, &checkid);
 	}
 
-	if ( m_abyFileHash == checkid ) {
+	if (m_abyFileHash == checkid) {
+		m_hashlist = hashlist;
 		return true;
 	} else {
-		m_hashlist.clear();
 		return false;
 	}
 }
 
-
-bool CKnownFile::LoadTagsFromFile(const CFileDataIO* file)
+bool CKnownFile::LoadTagsFromFile(const CFileDataIO *file)
 {
 	uint32 tagcount = file->ReadUInt32();
 	m_taglist.clear();
+	m_verifyResult = CVerifyLocalDataResult();
+	wxString verifyCorruptMD4, verifyCorruptAICH;
 	for (uint32 j = 0; j != tagcount; ++j) {
 		CTag newtag(*file, true);
-		switch(newtag.GetNameID()){
-			case FT_FILENAME:
-				if (GetFileName().IsOk()) {
-					// Unlike eMule, we actually prefer the second
-					// filename tag, since we use it to specify the
-					// 'universial' filename (see CPath::ToUniv).
-					CPath path = CPath::FromUniv(newtag.GetStr());
+		switch (newtag.GetNameID()) {
+		case FT_FILENAME:
+			if (GetFileName().IsOk()) {
+				// Unlike eMule, we prefer the second filename tag: it holds the
+				// 'universal' filename (see CPath::ToUniv).
+				CPath path = CPath::FromUniv(newtag.GetStr());
 
-					// May be invalid, if from older versions where
-					// unicoded filenames be saved as empty-strings.
-					if (path.IsOk()) {
-						SetFileName(path);
-					}
-				} else {
-					SetFileName(CPath(newtag.GetStr()));
+				// May be invalid, if from older versions where
+				// unicoded filenames be saved as empty-strings.
+				if (path.IsOk()) {
+					SetFileName(path);
 				}
-				break;
-
-			case FT_FILESIZE:
-				SetFileSize(newtag.GetInt());
-				m_AvailPartFrequency.clear();
-				m_AvailPartFrequency.insert(
-					m_AvailPartFrequency.begin(),
-					GetPartCount(), 0);
-				break;
-
-			case FT_ATTRANSFERRED:
-				statistic.SetAllTimeTransferred(statistic.GetAllTimeTransferred() + newtag.GetInt());
-				break;
-
-			case FT_ATTRANSFERREDHI:
-				statistic.SetAllTimeTransferred(statistic.GetAllTimeTransferred() + (((uint64)newtag.GetInt()) << 32));
-				break;
-
-			case FT_ATREQUESTED:
-				statistic.SetAllTimeRequests(newtag.GetInt());
-				break;
-
-			case FT_ATACCEPTED:
-				statistic.SetAllTimeAccepts(newtag.GetInt());
-				break;
-
-			case FT_ULPRIORITY:
-				m_iUpPriority = newtag.GetInt();
-				if( m_iUpPriority == PR_AUTO ){
-					m_iUpPriority = PR_HIGH;
-					m_bAutoUpPriority = true;
-				} else {
-					if (	m_iUpPriority != PR_VERYLOW &&
-						m_iUpPriority != PR_LOW &&
-						m_iUpPriority != PR_NORMAL &&
-						m_iUpPriority != PR_HIGH &&
-						m_iUpPriority != PR_VERYHIGH &&
-						m_iUpPriority != PR_POWERSHARE) {
-						m_iUpPriority = PR_NORMAL;
-					}
-
-					m_bAutoUpPriority = false;
-				}
-				break;
-
-			case FT_PERMISSIONS:
-			case FT_KADLASTPUBLISHKEY:
-			case FT_PARTFILENAME:
-				// Old tags, not used anymore. Just purge them.
-				break;
-
-			case FT_AICH_HASH: {
-				CAICHHash hash;
-				bool hashSizeOk =
-					hash.DecodeBase32(newtag.GetStr()) == CAICHHash::GetHashSize();
-				wxASSERT(hashSizeOk);
-				if (hashSizeOk) {
-					m_pAICHHashSet->SetMasterHash(hash, AICH_HASHSETCOMPLETE);
-				}
-				break;
+			} else {
+				SetFileName(CPath(newtag.GetStr()));
 			}
+			break;
 
-			case FT_KADLASTPUBLISHSRC:
-				SetLastPublishTimeKadSrc( newtag.GetInt(), 0 );
+		case FT_FILESIZE:
+			SetFileSize(newtag.GetInt());
+			m_AvailPartFrequency.clear();
+			m_AvailPartFrequency.insert(m_AvailPartFrequency.begin(), GetPartCount(), 0);
+			break;
 
-				if(GetLastPublishTimeKadSrc() > (uint32)time(NULL)+KADEMLIAREPUBLISHTIMES) {
-					//There may be a possibility of an older client that saved a random number here.. This will check for that..
-					SetLastPublishTimeKadSrc(0, 0);
+		case FT_ATTRANSFERRED:
+			statistic.SetAllTimeTransferred(statistic.GetAllTimeTransferred() + newtag.GetInt());
+			break;
+
+		case FT_ATTRANSFERREDHI:
+			statistic.SetAllTimeTransferred(
+				statistic.GetAllTimeTransferred() + (((uint64)newtag.GetInt()) << 32));
+			break;
+
+		case FT_ATREQUESTED:
+			statistic.SetAllTimeRequests(newtag.GetInt());
+			break;
+
+		case FT_ATACCEPTED:
+			statistic.SetAllTimeAccepts(newtag.GetInt());
+			break;
+
+		case FT_ULPRIORITY:
+			m_iUpPriority = newtag.GetInt();
+			if (m_iUpPriority == PR_AUTO) {
+				m_iUpPriority = PR_HIGH;
+				m_bAutoUpPriority = true;
+			} else {
+				if (m_iUpPriority != PR_VERY_LOW && m_iUpPriority != PR_LOW &&
+					m_iUpPriority != PR_NORMAL && m_iUpPriority != PR_HIGH &&
+					m_iUpPriority != PR_VERYHIGH && m_iUpPriority != PR_POWERSHARE) {
+					m_iUpPriority = PR_NORMAL;
 				}
-				break;
 
-			case FT_KADLASTPUBLISHNOTES:
-				SetLastPublishTimeKadNotes( newtag.GetInt() );
-				break;
+				m_bAutoUpPriority = false;
+			}
+			break;
 
-			case FT_LASTSEEN:
-				m_lastSeen = newtag.GetInt();
-				break;
+		case FT_PERMISSIONS:
+		case FT_KADLASTPUBLISHKEY:
+		case FT_PARTFILENAME:
+			// Old tags, not used anymore. Just purge them.
+			break;
 
-			default:
-				// Store them here and write them back on saving.
-				m_taglist.push_back(newtag);
+		case FT_AICH_HASH: {
+			CAICHHash hash;
+			bool hashSizeOk = hash.DecodeBase32(newtag.GetStr()) == CAICHHash::GetHashSize();
+			wxASSERT(hashSizeOk);
+			if (hashSizeOk) {
+				m_pAICHHashSet->SetMasterHash(hash, AICH_HASHSETCOMPLETE);
+				// EC exports GetAICHMasterHash() as a wxString tag.
+				MarkECChanged();
+			}
+			break;
 		}
+
+		case FT_KADLASTPUBLISHSRC:
+			SetLastPublishTimeKadSrc(newtag.GetInt(), 0);
+
+			if (GetLastPublishTimeKadSrc() > (uint32)time(NULL) + KADEMLIAREPUBLISHTIMES) {
+				// There may be a possibility of an older client that saved a random number
+				// here.. This will check for that..
+				SetLastPublishTimeKadSrc(0, 0);
+			}
+			break;
+
+		case FT_KADLASTPUBLISHNOTES:
+			SetLastPublishTimeKadNotes(newtag.GetInt());
+			break;
+
+		case FT_LASTSEEN:
+			m_lastSeen = newtag.GetInt();
+			break;
+
+		case FT_LASTUPLOADED:
+			// Live upload-activity timestamp (issue #466). Absent on a
+			// known.met that predates the feature -> stays 0 (unknown).
+			m_lastUploadDatetime = static_cast<time_t>(newtag.GetInt());
+			break;
+
+		case FT_SHAREDSINCE:
+			m_dateShared = static_cast<time_t>(newtag.GetInt());
+			break;
+
+		case FT_VERIFY_DATE:
+			m_verifyResult.date = newtag.GetInt();
+			break;
+
+		case FT_VERIFY_CORRUPTMD4:
+			verifyCorruptMD4 = newtag.GetStr();
+			break;
+
+		case FT_VERIFY_CORRUPTAICH:
+			verifyCorruptAICH = newtag.GetStr();
+			break;
+
+		default:
+			// Store them here and write them back on saving.
+			m_taglist.push_back(newtag);
+		}
+	}
+
+	// Corrupt lists without a date are orphans of a damaged record; drop them. Decoded after
+	// the loop, as validating them needs FT_FILESIZE.
+	if (m_verifyResult.date) {
+		m_verifyResult.DecodeCorrupted(verifyCorruptMD4, verifyCorruptAICH, GetFileSize());
 	}
 
 	return true;
 }
 
-
-bool CKnownFile::LoadDateFromFile(const CFileDataIO* file)
+bool CKnownFile::LoadDateFromFile(const CFileDataIO *file)
 {
 	m_lastDateChanged = file->ReadUInt32();
 
 	return true;
 }
 
-
-bool CKnownFile::LoadFromFile(const CFileDataIO* file)
+bool CKnownFile::LoadFromFile(const CFileDataIO *file)
 {
 	// SLUGFILLER: SafeHash - load first, verify later
 	bool ret1 = LoadDateFromFile(file);
-	bool ret2 = LoadHashsetFromFile(file,false);
+	bool ret2 = LoadHashsetFromFile(file, false);
 	bool ret3 = LoadTagsFromFile(file);
 	UpdatePartsInfo();
-	// Migration: a known.met written before FT_LASTSEEN was added
-	// leaves m_lastSeen at its Init() sentinel of 0. Fall back to
-	// the file's stored mtime as a proxy for "last known to be on
-	// disk at this name/date/size" -- accurate enough to drive the
-	// TTL prune on first save after upgrade rather than waiting a
-	// TTL window for all records to look "fresh now".
+	// Migration: a known.met written before FT_LASTSEEN leaves m_lastSeen at Init()'s sentinel
+	// of 0. Fall back to the file's stored mtime, accurate enough to drive the TTL prune on the
+	// first save after upgrade.
 	if (m_lastSeen == 0) {
-		m_lastSeen = (uint32) m_lastDateChanged;
+		m_lastSeen = (uint32)m_lastDateChanged;
 	}
 	// Final hash-count verification, needs to be done after the tags are loaded.
-	return ret1 && ret2 && ret3 && GetED2KPartHashCount()==GetHashCount();
+	return ret1 && ret2 && ret3 && GetED2KPartHashCount() == GetHashCount();
 	// SLUGFILLER: SafeHash
 }
 
-
-bool CKnownFile::WriteToFile(CFileDataIO* file)
+bool CKnownFile::WriteToFile(CFileDataIO *file)
 {
 	wxCHECK(!IsPartFile(), false);
 
 	// date
-	file->WriteUInt32(m_lastDateChanged);
+	file->WriteUInt32((uint32)m_lastDateChanged);
 	// hashset
 	file->WriteHash(m_abyFileHash);
 
@@ -718,22 +750,17 @@ bool CKnownFile::WriteToFile(CFileDataIO* file)
 	for (int i = 0; i < parts; ++i)
 		file->WriteHash(m_hashlist[i]);
 
-	//tags
-	const int iFixedTags = 9;	// +1 for FT_LASTSEEN
+	// tags
+	const int iFixedTags = 9; // +1 for FT_LASTSEEN
 	uint32 tagcount = iFixedTags;
 	if (HasProperAICHHashSet()) {
 		tagcount++;
 	}
-	// Float meta tags are currently not written. All older eMule versions < 0.28a have
-	// a bug in the meta tag reading+writing code. To achieve maximum backward
-	// compatibility for met files with older eMule versions we just don't write float
-	// tags. This is OK, because we (eMule) do not use float tags. The only float tags
-	// we may have to handle is the '# Sent' tag from the Hybrid, which is pretty
-	// useless but may be received from us via the servers.
-	//
-	// The code for writing the float tags SHOULD BE ENABLED in SOME MONTHS (after most
-	// people are using the newer eMule versions which do not write broken float tags).
-	for (size_t j = 0; j < m_taglist.size(); ++j){
+	// Float meta tags are not written: every eMule before 0.28a has a bug reading and writing
+	// them, and skipping them gives maximum backward compatibility. It costs nothing -- aMule
+	// uses no float tags, the only one it may have to handle being the Hybrid's '# Sent', which
+	// is useless but can arrive via the servers.
+	for (size_t j = 0; j < m_taglist.size(); ++j) {
 		if (m_taglist[j].IsInt() || m_taglist[j].IsStr()) {
 			++tagcount;
 		}
@@ -743,8 +770,30 @@ bool CKnownFile::WriteToFile(CFileDataIO* file)
 		++tagcount;
 	}
 
-	if (m_lastPublishTimeKadNotes){
+	if (m_lastPublishTimeKadNotes) {
 		++tagcount;
+	}
+
+	// Upload-activity tags (issue #466) -- only persisted once set.
+	if (m_lastUploadDatetime) {
+		++tagcount;
+	}
+
+	if (m_dateShared) {
+		++tagcount;
+	}
+
+	// Verify Local Data: the date after any completed check, the lists only on damage.
+	const wxString &verifyCorruptMD4 = m_verifyResult.EncodedMD4();
+	const wxString &verifyCorruptAICH = m_verifyResult.EncodedAICH();
+	if (m_verifyResult.date) {
+		++tagcount;
+		if (!verifyCorruptMD4.IsEmpty()) {
+			++tagcount;
+		}
+		if (!verifyCorruptAICH.IsEmpty()) {
+			++tagcount;
+		}
 	}
 
 	// standard tags
@@ -755,11 +804,10 @@ bool CKnownFile::WriteToFile(CFileDataIO* file)
 	// compatibility with pre-2.2 and other clients.
 	CTagString nametag_unicode(FT_FILENAME, GetFileName().GetRaw());
 	// We write it with BOM to keep eMule compatibility
-	nametag_unicode.WriteTagToFile(file,utf8strOptBOM);
+	nametag_unicode.WriteTagToFile(file, utf8strOptBOM);
 
-	// The non-unicoded filename is written in an 'universial'
-	// format, which allows us to identify files, even if the
-	// system locale changes.
+	// The non-unicoded filename is written in a 'universal' format, so files stay identifiable
+	// across a system-locale change.
 	CTagString nametag(FT_FILENAME, CPath::ToUniv(GetFileName()));
 	nametag.WriteTagToFile(file);
 
@@ -791,26 +839,47 @@ bool CKnownFile::WriteToFile(CFileDataIO* file)
 	CTagInt32 lastseentag(FT_LASTSEEN, m_lastSeen);
 	lastseentag.WriteTagToFile(file);
 
-	//AICH Filehash
+	// AICH Filehash
 	if (HasProperAICHHashSet()) {
 		CTagString aichtag(FT_AICH_HASH, m_pAICHHashSet->GetMasterHash().GetString());
 		aichtag.WriteTagToFile(file);
 	}
 
 	// Kad sources
-	if (m_lastPublishTimeKadSrc){
+	if (m_lastPublishTimeKadSrc) {
 		CTagInt32 kadLastPubSrc(FT_KADLASTPUBLISHSRC, m_lastPublishTimeKadSrc);
 		kadLastPubSrc.WriteTagToFile(file);
 	}
 
 	// Kad notes
-	if (m_lastPublishTimeKadNotes){
+	if (m_lastPublishTimeKadNotes) {
 		CTagInt32 kadLastPubNotes(FT_KADLASTPUBLISHNOTES, m_lastPublishTimeKadNotes);
 		kadLastPubNotes.WriteTagToFile(file);
 	}
 
-	//other tags
-	for (size_t j = 0; j < m_taglist.size(); ++j){
+	// Upload activity (issue #466)
+	if (m_lastUploadDatetime) {
+		CTagInt32 lastUpTag(FT_LASTUPLOADED, (uint32)m_lastUploadDatetime);
+		lastUpTag.WriteTagToFile(file);
+	}
+
+	if (m_dateShared) {
+		CTagInt32 sharedSinceTag(FT_SHAREDSINCE, (uint32)m_dateShared);
+		sharedSinceTag.WriteTagToFile(file);
+	}
+
+	if (m_verifyResult.date) {
+		CTagInt32(FT_VERIFY_DATE, m_verifyResult.date).WriteTagToFile(file);
+		if (!verifyCorruptMD4.IsEmpty()) {
+			CTagString(FT_VERIFY_CORRUPTMD4, verifyCorruptMD4).WriteTagToFile(file);
+		}
+		if (!verifyCorruptAICH.IsEmpty()) {
+			CTagString(FT_VERIFY_CORRUPTAICH, verifyCorruptAICH).WriteTagToFile(file);
+		}
+	}
+
+	// other tags
+	for (size_t j = 0; j < m_taglist.size(); ++j) {
 		if (m_taglist[j].IsInt() || m_taglist[j].IsStr()) {
 			m_taglist[j].WriteTagToFile(file);
 		}
@@ -818,8 +887,7 @@ bool CKnownFile::WriteToFile(CFileDataIO* file)
 	return true;
 }
 
-
-void CKnownFile::CreateHashFromHashlist(const ArrayOfCMD4Hash& hashes, CMD4Hash* Output)
+void CKnownFile::CreateHashFromHashlist(const ArrayOfCMD4Hash &hashes, CMD4Hash *Output)
 {
 	wxCHECK_RET(hashes.size(), "No input to hash from in CreateHashFromHashlist");
 
@@ -833,8 +901,8 @@ void CKnownFile::CreateHashFromHashlist(const ArrayOfCMD4Hash& hashes, CMD4Hash*
 	CreateHashFromInput(&buffer[0], buffer.size(), Output, NULL);
 }
 
-
-void CKnownFile::CreateHashFromFile(CFileAutoClose& file, uint64 offset, uint32 Length, CMD4Hash* Output, CAICHHashTree* pShaHashOut)
+void CKnownFile::CreateHashFromFile(
+	CFileAutoClose &file, uint64 offset, uint32 Length, CMD4Hash *Output, CAICHHashTree *pShaHashOut)
 {
 	wxCHECK_RET(Length, "No input to hash from in CreateHashFromFile");
 
@@ -845,96 +913,97 @@ void CKnownFile::CreateHashFromFile(CFileAutoClose& file, uint64 offset, uint32 
 	area.CheckError();
 }
 
-
-void CKnownFile::CreateHashFromInput(const uint8_t* input, uint32 Length, CMD4Hash* Output, CAICHHashTree* pShaHashOut )
+void CKnownFile::CreateHashFromInput(
+	const uint8_t *input, uint32 Length, CMD4Hash *Output, CAICHHashTree *pShaHashOut)
 {
 	wxASSERT_MSG(Output || pShaHashOut, "Nothing to do in CreateHashFromInput");
-	{ wxCHECK_RET(input, "No input to hash from in CreateHashFromInput"); }
+	{
+		wxCHECK_RET(input, "No input to hash from in CreateHashFromInput");
+	}
 	wxASSERT(Length <= PARTSIZE); // We never hash more than one PARTSIZE
 
 	CMemFile data(input, Length);
 
 	uint32 Required = Length;
-	uint8  X[64*128];
+	uint8 X[64 * 128];
 
-	uint32	posCurrentEMBlock = 0;
-	uint32	nIACHPos = 0;
+	uint32 posCurrentEMBlock = 0;
+	uint32 nIACHPos = 0;
 	CScopedPtr<CAICHHashAlgo> pHashAlg(CAICHHashSet::GetNewHashAlgo());
 
 	// This is all AICH.
 	while (Required >= 64) {
 		uint32 len = Required / 64;
-		if (len > sizeof(X)/(64 * sizeof(X[0]))) {
-			len = sizeof(X)/(64 * sizeof(X[0]));
+		if (len > sizeof(X) / (64 * sizeof(X[0]))) {
+			len = sizeof(X) / (64 * sizeof(X[0]));
 		}
 
 		data.Read(&X, len * 64);
 
 		// SHA hash needs 180KB blocks
 		if (pShaHashOut) {
-			if (nIACHPos + len*64 >= EMBLOCKSIZE) {
+			if (nIACHPos + len * 64 >= EMBLOCKSIZE) {
 				uint32 nToComplete = EMBLOCKSIZE - nIACHPos;
 				pHashAlg->Add(X, nToComplete);
-				wxASSERT( nIACHPos + nToComplete == EMBLOCKSIZE );
+				wxASSERT(nIACHPos + nToComplete == EMBLOCKSIZE);
 				pShaHashOut->SetBlockHash(EMBLOCKSIZE, posCurrentEMBlock, pHashAlg.get());
 				posCurrentEMBlock += EMBLOCKSIZE;
 				pHashAlg->Reset();
-				pHashAlg->Add(X+nToComplete,(len*64) - nToComplete);
-				nIACHPos = (len*64) - nToComplete;
-			}
-			else{
-				pHashAlg->Add(X, len*64);
-				nIACHPos += len*64;
+				pHashAlg->Add(X + nToComplete, (len * 64) - nToComplete);
+				nIACHPos = (len * 64) - nToComplete;
+			} else {
+				pHashAlg->Add(X, len * 64);
+				nIACHPos += len * 64;
 			}
 		}
 
-		Required -= len*64;
+		Required -= len * 64;
 	}
 	// bytes to read
 	Required = Length % 64;
-	if (Required != 0){
-		data.Read(&X,Required);
+	if (Required != 0) {
+		data.Read(&X, Required);
 
-		if (pShaHashOut != NULL){
-			if (nIACHPos + Required >= EMBLOCKSIZE){
+		if (pShaHashOut != NULL) {
+			if (nIACHPos + Required >= EMBLOCKSIZE) {
 				uint32 nToComplete = EMBLOCKSIZE - nIACHPos;
 				pHashAlg->Add(X, nToComplete);
-				wxASSERT( nIACHPos + nToComplete == EMBLOCKSIZE );
+				wxASSERT(nIACHPos + nToComplete == EMBLOCKSIZE);
 				pShaHashOut->SetBlockHash(EMBLOCKSIZE, posCurrentEMBlock, pHashAlg.get());
 				posCurrentEMBlock += EMBLOCKSIZE;
 				pHashAlg->Reset();
-				pHashAlg->Add(X+nToComplete, Required - nToComplete);
+				pHashAlg->Add(X + nToComplete, Required - nToComplete);
 				nIACHPos = Required - nToComplete;
-			}
-			else{
+			} else {
 				pHashAlg->Add(X, Required);
 				nIACHPos += Required;
 			}
 		}
 	}
-	if (pShaHashOut != NULL){
-		if(nIACHPos > 0){
+	if (pShaHashOut != NULL) {
+		if (nIACHPos > 0) {
 			pShaHashOut->SetBlockHash(nIACHPos, posCurrentEMBlock, pHashAlg.get());
 			posCurrentEMBlock += nIACHPos;
 		}
-		wxASSERT( posCurrentEMBlock == Length );
-		wxCHECK2( pShaHashOut->ReCalculateHash(pHashAlg.get(), false), );
+		wxASSERT(posCurrentEMBlock == Length);
+		wxCHECK2(pShaHashOut->ReCalculateHash(pHashAlg.get(), false), );
 	}
 
-	if (Output != NULL){
+	if (Output != NULL) {
 		CryptoPP::Weak::MD4 md4_hasher;
 		md4_hasher.CalculateDigest(Output->GetHash(), input, Length);
 	}
 }
 
-
-const CMD4Hash& CKnownFile::GetPartHash(uint16 part) const {
-	wxASSERT( part < m_hashlist.size() );
+const CMD4Hash &CKnownFile::GetPartHash(uint16 part) const
+{
+	wxASSERT(part < m_hashlist.size());
 
 	return m_hashlist[part];
 }
 
-CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 byRequestedVersion, uint16 nRequestedOptions)
+CPacket *CKnownFile::CreateSrcInfoPacket(
+	const CUpDownClient *forClient, uint8 byRequestedVersion, uint16 nRequestedOptions)
 {
 	// Kad reviewed
 
@@ -942,8 +1011,9 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 		return NULL;
 	}
 
-	if (((static_cast<CKnownFile*>(forClient->GetRequestFile()) != this)
-		&& (forClient->GetUploadFile() != this)) || forClient->GetUploadFileID() != GetFileHash()) {
+	if (((static_cast<CKnownFile *>(forClient->GetRequestFile()) != this) &&
+		    (forClient->GetUploadFile() != this)) ||
+		forClient->GetUploadFileID() != GetFileHash()) {
 		wxString file1 = _("Unknown");
 		if (forClient->GetRequestFile() && forClient->GetRequestFile()->GetFileName().IsOk()) {
 			file1 = forClient->GetRequestFile()->GetFileName().GetPrintable();
@@ -954,16 +1024,20 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 		if (GetFileName().IsOk()) {
 			file2 = GetFileName().GetPrintable();
 		}
-		AddDebugLogLineN(logKnownFiles, "File mismatch on source packet (K) Sending: " + file1 + "  From: " + file2);
+		AddDebugLogLineN(logKnownFiles,
+			"File mismatch on source packet (K) Sending: " + file1 + "  From: " + file2);
 		return NULL;
 	}
 
-	const BitVector& rcvstatus = forClient->GetUpPartStatus();
+	const BitVector &rcvstatus = forClient->GetUpPartStatus();
 	bool SupportsUploadChunksState = !rcvstatus.empty();
-	//wxASSERT(rcvstatus.size() == GetPartCount()); // Obviously!
+	// wxASSERT(rcvstatus.size() == GetPartCount()); // Obviously!
 	if (rcvstatus.size() != GetPartCount()) {
 		// Yuck. Same file but different part count? Seriously fucked up.
-		AddDebugLogLineN(logKnownFiles, CFormat("Impossible situation: different partcounts for the same known file: %i (client) and %i (file)") % rcvstatus.size() % GetPartCount());
+		AddDebugLogLineN(logKnownFiles,
+			CFormat("Impossible situation: different partcounts for the same known file: %i "
+				"(client) and %i (file)") %
+				rcvstatus.size() % GetPartCount());
 		return NULL;
 	}
 
@@ -971,7 +1045,7 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 
 	uint8 byUsedVersion;
 	bool bIsSX2Packet;
-	if (forClient->SupportsSourceExchange2() && byRequestedVersion > 0){
+	if (forClient->SupportsSourceExchange2() && byRequestedVersion > 0) {
 		// the client uses SourceExchange2 and requested the highest version he knows
 		// and we send the highest version we know, but of course not higher than his request
 		byUsedVersion = std::min(byRequestedVersion, (uint8)SOURCEEXCHANGE2_VERSION);
@@ -980,13 +1054,16 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 
 		// we don't support any special SX2 options yet, reserved for later use
 		if (nRequestedOptions != 0) {
-			AddDebugLogLineN(logKnownFiles, CFormat("Client requested unknown options for SourceExchange2: %u") % nRequestedOptions);
+			AddDebugLogLineN(logKnownFiles,
+				CFormat("Client requested unknown options for SourceExchange2: %u") %
+					nRequestedOptions);
 		}
 	} else {
 		byUsedVersion = forClient->GetSourceExchange1Version();
 		bIsSX2Packet = false;
 		if (forClient->SupportsSourceExchange2()) {
-			AddDebugLogLineN(logKnownFiles, "Client which announced to support SX2 sent SX1 packet instead");
+			AddDebugLogLineN(logKnownFiles,
+				"Client which announced to support SX2 sent SX1 packet instead");
 		}
 	}
 
@@ -997,28 +1074,27 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 	uint32 cDbgNoSrc = 0;
 
 	SourceSet::iterator it = m_ClientUploadList.begin();
-	for ( ; it != m_ClientUploadList.end(); ++it ) {
+	for (; it != m_ClientUploadList.end(); ++it) {
 		const CUpDownClient *cur_src = it->GetClient();
 
-		if (	cur_src->HasLowID() ||
-			cur_src == forClient ||
-			!(	cur_src->GetUploadState() == US_UPLOADING ||
+		if (cur_src->HasLowID() || cur_src == forClient ||
+			!(cur_src->GetUploadState() == US_UPLOADING ||
 				cur_src->GetUploadState() == US_ONUPLOADQUEUE)) {
 			continue;
 		}
 
 		bool bNeeded = false;
 
-		if ( SupportsUploadChunksState ) {
-			const BitVector& srcstatus = cur_src->GetUpPartStatus();
-			if ( !srcstatus.empty() ) {
-				//wxASSERT(srcstatus.size() == GetPartCount()); // Obviously!
+		if (SupportsUploadChunksState) {
+			const BitVector &srcstatus = cur_src->GetUpPartStatus();
+			if (!srcstatus.empty()) {
+				// wxASSERT(srcstatus.size() == GetPartCount()); // Obviously!
 				if (srcstatus.size() != GetPartCount()) {
 					continue;
 				}
-				if ( cur_src->GetUpPartCount() == forClient->GetUpPartCount() ) {
-					for (int x = 0; x < GetPartCount(); x++ ) {
-						if ( srcstatus.get(x) && !rcvstatus.get(x) ) {
+				if (cur_src->GetUpPartCount() == forClient->GetUpPartCount()) {
+					for (int x = 0; x < GetPartCount(); x++) {
+						if (srcstatus.get(x) && !rcvstatus.get(x)) {
 							// We know the receiving client needs
 							// a chunk from this client.
 							bNeeded = true;
@@ -1033,20 +1109,17 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 				bNeeded = true;
 			}
 		} else {
-			// remote client does not support upload chunk status,
-			// search sources which have at least one complete part
-			// we could even sort the list of sources by available
-			// chunks to return as much sources as possible which
-			// have the most available chunks. but this could be
-			// a noticeable performance problem.
-			const BitVector& srcstatus = cur_src->GetUpPartStatus();
-			if ( !srcstatus.empty() ) {
-				//wxASSERT(srcstatus.size() == GetPartCount());
+			// The remote client does not support upload chunk status, so search for
+			// sources with at least one complete part. Sorting the sources by available
+			// chunks would return more of them, at a noticeable performance cost.
+			const BitVector &srcstatus = cur_src->GetUpPartStatus();
+			if (!srcstatus.empty()) {
+				// wxASSERT(srcstatus.size() == GetPartCount());
 				if (srcstatus.size() != GetPartCount()) {
 					continue;
 				}
-				for (int x = 0; x < GetPartCount(); x++ ) {
-					if ( srcstatus.get(x) ) {
+				for (int x = 0; x < GetPartCount(); x++) {
+					if (srcstatus.get(x)) {
 						// this client has at least one chunk
 						bNeeded = true;
 						break;
@@ -1059,10 +1132,10 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 			}
 		}
 
-		if ( bNeeded ) {
+		if (bNeeded) {
 			nCount++;
 			uint32 dwID;
-			if(byUsedVersion >= 3) {
+			if (byUsedVersion >= 3) {
 				dwID = cur_src->GetUserIDHybrid();
 			} else {
 				dwID = cur_src->GetIP();
@@ -1073,19 +1146,21 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 			data.WriteUInt16(cur_src->GetServerPort());
 
 			if (byUsedVersion >= 2) {
-			    data.WriteHash(cur_src->GetUserHash());
+				data.WriteHash(cur_src->GetUserHash());
 			}
 
-			if (byUsedVersion >= 4){
+			if (byUsedVersion >= 4) {
 				// CryptSettings - SourceExchange V4
 				// 5 Reserved (!)
 				// 1 CryptLayer Required
 				// 1 CryptLayer Requested
 				// 1 CryptLayer Supported
-				const uint8 uSupportsCryptLayer	= cur_src->SupportsCryptLayer() ? 1 : 0;
-				const uint8 uRequestsCryptLayer	= cur_src->RequestsCryptLayer() ? 1 : 0;
-				const uint8 uRequiresCryptLayer	= cur_src->RequiresCryptLayer() ? 1 : 0;
-				const uint8 byCryptOptions = (uRequiresCryptLayer << 2) | (uRequestsCryptLayer << 1) | (uSupportsCryptLayer << 0);
+				const uint8 uSupportsCryptLayer = cur_src->SupportsCryptLayer() ? 1 : 0;
+				const uint8 uRequestsCryptLayer = cur_src->RequestsCryptLayer() ? 1 : 0;
+				const uint8 uRequiresCryptLayer = cur_src->RequiresCryptLayer() ? 1 : 0;
+				const uint8 byCryptOptions = (uRequiresCryptLayer << 2) |
+							     (uRequestsCryptLayer << 1) |
+							     (uSupportsCryptLayer << 0);
 				data.WriteUInt8(byCryptOptions);
 			}
 
@@ -1102,28 +1177,34 @@ CPacket* CKnownFile::CreateSrcInfoPacket(const CUpDownClient* forClient, uint8 b
 	data.Seek(bIsSX2Packet ? 17 : 16, wxFromStart);
 	data.WriteUInt16(nCount);
 
-	CPacket* result = new CPacket(data, OP_EMULEPROT, bIsSX2Packet ? OP_ANSWERSOURCES2 : OP_ANSWERSOURCES);
+	CPacket *result =
+		new CPacket(data, OP_EMULEPROT, bIsSX2Packet ? OP_ANSWERSOURCES2 : OP_ANSWERSOURCES);
 
-	if ( result->GetPacketSize() > 354 ) {
+	if (result->GetPacketSize() > 354) {
 		result->PackPacket();
 	}
 
 	return result;
 }
 
+void CKnownFile::CreateOfferedFilePacket(CMemFile *files, CServer *pServer, CUpDownClient *pClient)
+{
 
-void CKnownFile::CreateOfferedFilePacket(
-	CMemFile *files,
-	CServer *pServer,
-	CUpDownClient *pClient) {
+	// Used both to offer files to the local server and to send shared files to another client.
+	// In each case we send our IP+Port only if we have a HighID.
 
-	// This function is used for offering files to the local server and for sending
-	// shared files to some other client. In each case we send our IP+Port only, if
-	// we have a HighID.
+	wxCHECK_RET(!(pClient && pServer), "pClient and pServer cannot both be non-null");
 
-	wxASSERT(!(pClient && pServer));
-
-	SetPublishedED2K(true);
+	// Only a publish to the server means "published". The flag exists so
+	// CSharedFileList::SendListToServer() can tell which files it still owes the server, and it
+	// is cleared when a server connection is made (CServerConnect). Setting it while answering
+	// a peer's browse request -- which this same function serves, with pClient instead of
+	// pServer -- told the publisher those files were already offered, so they silently stopped
+	// being published until the next server (re)connect. It also woke the shared-files view
+	// once per file, for a browse that changes nothing the user can see (issue #898).
+	if (pServer) {
+		SetPublishedED2K(true);
+	}
 	files->WriteHash(GetFileHash());
 
 	uint32 nClientID = 0;
@@ -1131,13 +1212,15 @@ void CKnownFile::CreateOfferedFilePacket(
 
 	if (pServer) {
 		if (pServer->GetTCPFlags() & SRV_TCPFLG_COMPRESSION) {
-			#define FILE_COMPLETE_ID		0xfbfbfbfb
-			#define FILE_COMPLETE_PORT	0xfbfb
-			#define FILE_INCOMPLETE_ID	0xfcfcfcfc
-			#define FILE_INCOMPLETE_PORT	0xfcfc
+#define FILE_COMPLETE_ID 0xfbfbfbfb
+#define FILE_COMPLETE_PORT 0xfbfb
+#define FILE_INCOMPLETE_ID 0xfcfcfcfc
+#define FILE_INCOMPLETE_PORT 0xfcfc
 			// complete   file: ip 251.251.251 (0xfbfbfbfb) port 0xfbfb
 			// incomplete file: op 252.252.252 (0xfcfcfcfc) port 0xfcfc
-			if (GetStatus() == PS_COMPLETE) {
+			// A file with parts a check found corrupt is offered as incomplete: peers are told
+			// we lack those parts (WritePartStatus), so the server should not count us complete.
+			if (GetStatus() == PS_COMPLETE && !m_verifyResult.IsCorrupt()) {
 				nClientID = FILE_COMPLETE_ID;
 				nClientPort = FILE_COMPLETE_PORT;
 			} else {
@@ -1145,7 +1228,7 @@ void CKnownFile::CreateOfferedFilePacket(
 				nClientPort = FILE_INCOMPLETE_PORT;
 			}
 		} else {
-			if (theApp->IsConnectedED2K() && !::IsLowID(theApp->GetED2KID())){
+			if (theApp->IsConnectedED2K() && !::IsLowID(theApp->GetED2KID())) {
 				nClientID = theApp->GetID();
 				nClientPort = thePrefs::GetPort();
 			}
@@ -1167,38 +1250,41 @@ void CKnownFile::CreateOfferedFilePacket(
 	// The printable filename is used because it's destined for another user.
 	tags.push_back(new CTagString(FT_FILENAME, GetFileName().GetPrintable()));
 
-	if (pClient && pClient->GetVBTTags()) {
-		tags.push_back(new CTagVarInt(FT_FILESIZE, GetFileSize()));
+	if (!IsLargeFile()) {
+		tags.push_back(new CTagInt32(FT_FILESIZE, GetFileSize()));
 	} else {
-		if (!IsLargeFile()){
-			tags.push_back(new CTagInt32(FT_FILESIZE, GetFileSize()));
-		} else {
-			// Large file
-			// we send 2*32 bit tags to servers, but a real 64 bit tag to other clients.
-			if (pServer) {
-				if (!pServer->SupportsLargeFilesTCP()){
-					wxFAIL;
-					tags.push_back(new CTagInt32(FT_FILESIZE, 0));
-				} else {
-					tags.push_back(new CTagInt32(FT_FILESIZE, (uint32)GetFileSize()));
-					tags.push_back(new CTagInt32(FT_FILESIZE_HI, (uint32)(GetFileSize() >> 32)));
-				}
+		// Large file
+		// we send 2*32 bit tags to servers, but a real 64 bit tag to other clients.
+		if (pServer) {
+			if (!pServer->SupportsLargeFilesTCP()) {
+				wxFAIL;
+				tags.push_back(new CTagInt32(FT_FILESIZE, 0));
 			} else {
-				if (!pClient->SupportsLargeFiles()) {
-					wxFAIL;
-					tags.push_back(new CTagInt32(FT_FILESIZE, 0));
-				} else {
-					tags.push_back(new CTagInt64(FT_FILESIZE, GetFileSize()));
-				}
+				tags.push_back(new CTagInt32(FT_FILESIZE, (uint32)GetFileSize()));
+				tags.push_back(new CTagInt32(FT_FILESIZE_HI, (uint32)(GetFileSize() >> 32)));
+			}
+		} else {
+			if (!pClient->SupportsLargeFiles()) {
+				wxFAIL;
+				tags.push_back(new CTagInt32(FT_FILESIZE, 0));
+			} else {
+				tags.push_back(new CTagInt64(FT_FILESIZE, GetFileSize()));
 			}
 		}
 	}
 
 	if (GetFileRating()) {
-		tags.push_back(new CTagVarInt(FT_FILERATING, GetFileRating(), (pClient && pClient->GetVBTTags()) ? 0 : 32));
+		uint32 ratingValue = GetFileRating();
+		if (pClient) {
+			// Servers relay the rating in a packed format (low byte = rating * 51). When we
+			// build a source-exchange packet for another client we must use that same format,
+			// otherwise remote clients decode it as 0. Servers themselves want the raw 0-5.
+			ratingValue *= (255 / 5);
+		}
+		tags.push_back(new CTagVarInt(FT_FILERATING, ratingValue, 32));
 	}
 
-	// NOTE: Archives and CD-Images are published+searched with file type "Pro"
+	// NOTE: Archives and disc images are published+searched with file type "Pro"
 	bool bAddedFileType = false;
 	if (pServer && (pServer->GetTCPFlags() & SRV_TCPFLG_TYPETAGINTEGER)) {
 		// Send integer file type tags to newer servers
@@ -1209,24 +1295,42 @@ void CKnownFile::CreateOfferedFilePacket(
 		}
 	}
 	if (!bAddedFileType) {
-		// Send string file type tags to:
-		//	- newer servers, in case there is no integer type available for the file type (e.g. emulecollection)
-		//	- older servers
-		//	- all clients
+		// String file type tags go to newer servers (in case no integer type exists for the
+		// file type, e.g. emulecollection), older servers, and all clients.
 		wxString strED2KFileType(GetED2KFileTypeSearchTerm(GetED2KFileTypeID(GetFileName())));
 		if (!strED2KFileType.IsEmpty()) {
 			tags.push_back(new CTagString(FT_FILETYPE, strED2KFileType));
 		}
 	}
 
-	// There, we could add MetaData info, if we ever get to have that.
+	// Media metadata (populated by MediaProbe at share-add time). Each tag is emitted only when
+	// nonzero / non-empty: older ed2k clients and servers ignore unknown tag IDs but should
+	// never be asked to parse a 0-valued FT_MEDIA_LENGTH. Fixed 32-bit encoding, as for every
+	// other client-bound tag here.
+	if (uint32 len = GetIntTagValue(FT_MEDIA_LENGTH)) {
+		tags.push_back(new CTagVarInt(FT_MEDIA_LENGTH, len, 32));
+	}
+	if (uint32 br = GetIntTagValue(FT_MEDIA_BITRATE)) {
+		tags.push_back(new CTagVarInt(FT_MEDIA_BITRATE, br, 32));
+	}
+	// Artist / album / title alongside the other three: this was the only publisher still
+	// sending three of the six, so a peer searching by artist could match a Kad-published copy
+	// of a file and not the ed2k-published one.
+	static const uint8 kMediaStrTags[] = {
+		FT_MEDIA_CODEC, FT_MEDIA_ARTIST, FT_MEDIA_ALBUM, FT_MEDIA_TITLE
+	};
+	for (const uint8 id : kMediaStrTags) {
+		const wxString &value = GetStrTagValue(id);
+		if (!value.IsEmpty()) {
+			tags.push_back(new CTagString(id, value));
+		}
+	}
 
 	EUtf8Str eStrEncode;
 
 	bool unicode_support =
 		// eservers that support UNICODE.
-		(pServer && (pServer->GetUnicodeSupport()))
-		||
+		(pServer && (pServer->GetUnicodeSupport())) ||
 		// clients that support unicode
 		(pClient && pClient->GetUnicodeSupport());
 	eStrEncode = unicode_support ? utf8strRaw : utf8strNone;
@@ -1237,17 +1341,16 @@ void CKnownFile::CreateOfferedFilePacket(
 	// have to identify the support for new tags by version.
 	bool new_ed2k =
 		// eMule client > 0.42f
-		(pClient && pClient->IsEmuleClient() && pClient->GetVersion()  >= MAKE_CLIENT_VERSION(0,42,7))
-		||
+		(pClient && pClient->IsEmuleClient() &&
+			pClient->GetVersion() >= MAKE_CLIENT_VERSION(0, 42, 7)) ||
 		// aMule >= 2.0.0rc8. Sadly, there's no way to check the rcN number, so I checked
 		// the rc8 changelog. On rc8 OSInfo was introduced, so...
-		(pClient && pClient->GetClientSoft() == SO_AMULE && !pClient->GetClientOSInfo().IsEmpty())
-		||
+		(pClient && pClient->GetClientSoft() == SO_AMULE && !pClient->GetClientOSInfo().IsEmpty()) ||
 		// eservers use a flag for this, at least.
 		(pServer && (pServer->GetTCPFlags() & SRV_TCPFLG_NEWTAGS));
 
-	for (TagPtrList::iterator it = tags.begin(); it != tags.end(); ++it ) {
-		CTag* pTag = *it;
+	for (TagPtrList::iterator it = tags.begin(); it != tags.end(); ++it) {
+		CTag *pTag = *it;
 		if (new_ed2k) {
 			pTag->WriteNewEd2kTag(files, eStrEncode);
 		} else {
@@ -1256,7 +1359,6 @@ void CKnownFile::CreateOfferedFilePacket(
 		delete pTag;
 	}
 }
-
 
 // Updates priority of file if autopriority is activated
 void CKnownFile::UpdateAutoUpPriority()
@@ -1280,55 +1382,65 @@ void CKnownFile::UpdateAutoUpPriority()
 	}
 }
 
-void CKnownFile::SetFileCommentRating(const wxString& strNewComment, int8 iNewRating)
+void CKnownFile::SetFileCommentRating(const wxString &strNewComment, int8 iNewRating)
 {
 	if (m_strComment != strNewComment || m_iRating != iNewRating) {
 		SetLastPublishTimeKadNotes(0);
 		wxString strCfgPath = "/" + m_abyFileHash.Encode() + "/";
 
-		wxConfigBase* cfg = wxConfigBase::Get();
+		wxConfigBase *cfg = wxConfigBase::Get();
 		if (strNewComment.IsEmpty() && iNewRating == 0) {
 			cfg->DeleteGroup(strCfgPath);
 		} else {
-			cfg->Write( strCfgPath + "Comment", strNewComment);
-			cfg->Write( strCfgPath + "Rate", (int)iNewRating);
+			cfg->Write(strCfgPath + "Comment", strNewComment);
+			cfg->Write(strCfgPath + "Rate", (int)iNewRating);
 		}
 
 		m_strComment = strNewComment;
 		m_iRating = iNewRating;
 
 		SourceSet::iterator it = m_ClientUploadList.begin();
-		for ( ; it != m_ClientUploadList.end(); ++it ) {
+		for (; it != m_ClientUploadList.end(); ++it) {
 			it->SetCommentDirty();
 		}
+		// EC exports both comment and rating.
+		MarkECChanged();
 	}
 }
 
-
-void CKnownFile::SetUpPriority(uint8 iNewUpPriority, bool m_bsave){
+void CKnownFile::SetUpPriority(uint8 iNewUpPriority, bool m_bsave)
+{
 	if (m_iUpPriority != iNewUpPriority && IsPartFile()) {
-		static_cast<CPartFile*>(this)->MarkMetDirty();
+		static_cast<CPartFile *>(this)->MarkMetDirty();
+	}
+	if (m_iUpPriority != iNewUpPriority) {
+		MarkECChanged();
 	}
 	m_iUpPriority = iNewUpPriority;
-	if( IsPartFile() && m_bsave ) {
-		static_cast<CPartFile*>(this)->SavePartFile();
+	if (IsPartFile() && m_bsave) {
+		static_cast<CPartFile *>(this)->SavePartFile();
 	}
 }
 
-void CKnownFile::SetAutoUpPriority(bool flag){
+void CKnownFile::SetAutoUpPriority(bool flag)
+{
 	if (m_bAutoUpPriority != flag && IsPartFile()) {
-		static_cast<CPartFile*>(this)->MarkMetDirty();
+		static_cast<CPartFile *>(this)->MarkMetDirty();
+	}
+	if (m_bAutoUpPriority != flag) {
+		// EC exports prio with the auto flag folded in (+10 offset for auto).
+		MarkECChanged();
 	}
 	m_bAutoUpPriority = flag;
 }
 
-void CKnownFile::SetPublishedED2K(bool val){
+void CKnownFile::SetPublishedED2K(bool val)
+{
 	if (m_PublishedED2K == val) {
-		// No-op state changes are a hot path during ClearED2KPublishInfo
-		// (which writes false to every shared file regardless of current
-		// state) — the GUI cascade is O(N) per call due to FindItem in
-		// CSharedFilesCtrl::UpdateItem, so unconditional notify here was
-		// O(N²) on a single-threaded main loop. See #302.
+		// No-op state changes are a hot path during ClearED2KPublishInfo, which writes
+		// false to every shared file regardless of current state. The GUI cascade is O(N)
+		// per call (FindItem in CSharedFilesCtrl::UpdateItem), so an unconditional notify
+		// here was O(N^2) on a single-threaded main loop. See #302.
 		return;
 	}
 	m_PublishedED2K = val;
@@ -1337,47 +1449,126 @@ void CKnownFile::SetPublishedED2K(bool val){
 
 bool CKnownFile::PublishNotes()
 {
-	if(m_lastPublishTimeKadNotes > (uint32)time(NULL)) {
+	if (m_lastPublishTimeKadNotes > (uint32)time(NULL)) {
 		return false;
 	}
 
-	if(!GetFileComment().IsEmpty()) {
-		m_lastPublishTimeKadNotes = (uint32)time(NULL)+KADEMLIAREPUBLISHTIMEN;
+	if (!GetFileComment().IsEmpty()) {
+		m_lastPublishTimeKadNotes = (uint32)time(NULL) + KADEMLIAREPUBLISHTIMEN;
 		return true;
 	}
 
-	if(GetFileRating() != 0) {
-		m_lastPublishTimeKadNotes = (uint32)time(NULL)+KADEMLIAREPUBLISHTIMEN;
+	if (GetFileRating() != 0) {
+		m_lastPublishTimeKadNotes = (uint32)time(NULL) + KADEMLIAREPUBLISHTIMEN;
 		return true;
 	}
 
 	return false;
 }
 
-bool CKnownFile::PublishSrc()
+bool CAbstractFile::RequestKadNoteSearch()
 {
-	uint32 lastBuddyIP = 0;
-
-	if( theApp->IsFirewalled() ) {
-		CUpDownClient* buddy = theApp->clientlist->GetBuddy();
-		if( buddy ) {
-			lastBuddyIP = theApp->clientlist->GetBuddy()->GetIP();
-			if( lastBuddyIP != m_lastBuddyIP ) {
-				SetLastPublishTimeKadSrc( (uint32)time(NULL)+KADEMLIAREPUBLISHTIMES, lastBuddyIP );
-				return true;
-			}
-		} else {
-			return false;
-		}
-	}
-
-	if(m_lastPublishTimeKadSrc > (uint32)time(NULL)) {
+#ifndef CLIENT_GUI
+	// Kad must be up; the notes lookup runs against the DHT.
+	if (!Kademlia::CKademlia::IsRunning() || !Kademlia::CKademlia::IsConnected()) {
+		AddLogLineN(CFormat(_("Kad note search for '%s' not started: Kad is not connected")) %
+			    GetFileName());
 		return false;
 	}
 
-	SetLastPublishTimeKadSrc((uint32)time(NULL)+KADEMLIAREPUBLISHTIMES,lastBuddyIP);
-	return true;
+	// One in-flight lookup per file at a time.
+	if (IsKadCommentSearchRunning()) {
+		AddLogLineN(
+			CFormat(_("Kad note search for '%s' not started: a note lookup is already running "
+				  "for this file")) %
+			GetFileName());
+		return false;
+	}
 
+	// The NOTES request builder reads the file size from the local shared list, download queue
+	// or current search results (mirroring eMule); a file in none of those cannot be looked up,
+	// so do not spawn a search that would immediately self-terminate.
+	if (!theApp->sharedfiles->GetFileByID(GetFileHash()) &&
+		!theApp->downloadqueue->GetFileByID(GetFileHash()) &&
+		!theApp->searchlist->GetSearchFileByID(GetFileHash())) {
+		AddLogLineN(CFormat(_("Kad note search for '%s' not started: file is not in the shared list, "
+				      "download queue or search results")) %
+			    GetFileName());
+		return false;
+	}
+
+	Kademlia::CUInt128 kadFileID;
+	kadFileID.SetValueBE(GetFileHash().GetHash());
+	// A Kad search is keyed by its target hash, and a downloading file already runs a source
+	// search on that hash (CSearch::FILE), so a notes lookup cannot start until it ends (<=45
+	// s). This is the common transient failure; tell the user to retry rather than fail
+	// opaquely.
+	if (Kademlia::CSearchManager::AlreadySearchingFor(kadFileID)) {
+		AddLogLineN(
+			CFormat(_("Kad note search for '%s' not started: another Kad search (e.g. a source "
+				  "search) is already using this file's hash - try again shortly")) %
+			GetFileName());
+		return false;
+	}
+
+	// Incoming notes are merged by CAbstractFile::AddNote, which dedups by source
+	// IP / ID, so refreshing does not accumulate duplicates.
+	if (!Kademlia::CSearchManager::PrepareLookup(Kademlia::CSearch::NOTES, true, kadFileID)) {
+		AddLogLineN(CFormat(_("Kad note search for '%s' not started: PrepareLookup failed")) %
+			    GetFileName());
+		return false;
+	}
+
+	SetKadCommentSearchRunning(true);
+	// For a shared/download file, bump its EC generation so the next incremental update re-
+	// serializes it with the running flag set: that is how amulegui and amuleapi observe the
+	// lookup starting (the cleared flag is emitted the same way in ~CSearch). A search result
+	// carries no EC generation; its flag rides the periodic search-results poll instead.
+	CKnownFile *knownFile = theApp->sharedfiles->GetFileByID(GetFileHash());
+	if (!knownFile) {
+		knownFile = theApp->downloadqueue->GetFileByID(GetFileHash());
+	}
+	if (knownFile) {
+		knownFile->MarkECChanged();
+	}
+	return true;
+#else
+	// amulegui has no local Kad; the GUI triggers the lookup over EC instead.
+	return false;
+#endif
+}
+
+bool CKnownFile::PublishSrc()
+{
+	const SKadPublishFacts facts = CSharedFileList::CurrentKadPublishFacts();
+	if (!PublishesToKad(facts)) {
+		return false;
+	}
+	// Only a buddy route is tracked, so gaining or losing a buddy republishes at once.
+	const bool needsBuddy = DecideKadSourcePublish(facts) == EKadSourcePublish::Buddy;
+	uint32 buddyIP = 0;
+	uint16 buddyPort = 0;
+	if (needsBuddy) {
+		CUpDownClient *buddy = theApp->clientlist->GetBuddy();
+		if (buddy) {
+			buddyIP = buddy->GetIP();
+			buddyPort = buddy->GetUDPPort();
+		}
+	}
+
+	const uint32 now = static_cast<uint32>(time(nullptr));
+	if (!Kademlia::CanPublishSource(needsBuddy,
+		    buddyIP,
+		    m_lastBuddyIP,
+		    m_lastPublishTimeKadSrc,
+		    now,
+		    buddyPort,
+		    m_lastBuddyPort)) {
+		return false;
+	}
+
+	SetLastPublishTimeKadSrc(now + KADEMLIAREPUBLISHTIMES, buddyIP, buddyPort);
+	return true;
 }
 
 void CKnownFile::UpdatePartsInfo()
@@ -1386,8 +1577,28 @@ void CKnownFile::UpdatePartsInfo()
 	uint16 partcount = GetPartCount();
 	bool flag = (time(NULL) - m_nCompleteSourcesTime > 0);
 
+	// One transition must not wait out the throttle: the upload list going empty. Every caller
+	// here is driven by a peer event and there is no periodic sweep, so if the last requesting
+	// peer leaves inside the 60 s window the throttled call is the final one this file will
+	// ever get, and the count would keep its last value for the life of the process. That is
+	// the staleness this whole path is about, so the answer that is both certain and free -- no
+	// peers, no complete sources -- is not worth deferring.
+	//
+	// Guarded on the values actually being non-zero, so a file already settled at 0 does not
+	// re-enter the recompute on every later call. All three exported fields are asked, not just
+	// the scalar: Hi is a percentile of the peers' self-reported counts, floored at the scalar
+	// but never tied to it, so it can still be non-zero once the scalar has reached 0 -- and Hi
+	// is what the desktop column and the Web UI detail panel render (issue #1065). See
+	// CompleteSourcesNeedRecompute().
+	if (!flag && CompleteSourcesNeedRecompute(m_ClientUploadList.empty(),
+			     m_nCompleteSourcesCount,
+			     m_nCompleteSourcesCountLo,
+			     m_nCompleteSourcesCountHi)) {
+		flag = true;
+	}
+
 	// Ensure the frequency-list is ready
-	if ( m_AvailPartFrequency.size() != GetPartCount() ) {
+	if (m_AvailPartFrequency.size() != GetPartCount()) {
 		m_AvailPartFrequency.clear();
 		m_AvailPartFrequency.insert(m_AvailPartFrequency.begin(), GetPartCount(), 0);
 	}
@@ -1397,20 +1608,20 @@ void CKnownFile::UpdatePartsInfo()
 		count.reserve(m_ClientUploadList.size());
 
 		SourceSet::iterator it = m_ClientUploadList.begin();
-		for ( ; it != m_ClientUploadList.end(); ++it ) {
-			CUpDownClient* client = it->GetClient();
-			if ( !client->GetUpPartStatus().empty() && client->GetUpPartCount() == partcount ) {
+		for (; it != m_ClientUploadList.end(); ++it) {
+			CUpDownClient *client = it->GetClient();
+			if (!client->GetUpPartStatus().empty() && client->GetUpPartCount() == partcount) {
 				count.push_back(client->GetUpCompleteSourcesCount());
 			}
 		}
 
 		m_nCompleteSourcesCount = m_nCompleteSourcesCountLo = m_nCompleteSourcesCountHi = 0;
 
-		if( partcount > 0) {
+		if (partcount > 0) {
 			m_nCompleteSourcesCount = m_AvailPartFrequency[0];
 		}
 		for (uint16 i = 1; i < partcount; ++i) {
-			if( m_nCompleteSourcesCount > m_AvailPartFrequency[i]) {
+			if (m_nCompleteSourcesCount > m_AvailPartFrequency[i]) {
 				m_nCompleteSourcesCount = m_AvailPartFrequency[i];
 			}
 		}
@@ -1421,99 +1632,92 @@ void CKnownFile::UpdatePartsInfo()
 			std::sort(count.begin(), count.end(), std::less<uint16>());
 
 			// calculate range
-			int i = n >> 1;			// (n / 2)
-			int j = (n * 3) >> 2;	// (n * 3) / 4
-			int k = (n * 7) >> 3;	// (n * 7) / 8
+			int i = n >> 1;       // (n / 2)
+			int j = (n * 3) >> 2; // (n * 3) / 4
+			int k = (n * 7) >> 3; // (n * 7) / 8
 
 			// For complete files, trust the people your uploading to more...
 
-			// For low guess and normal guess count
-			//	- If we see more sources then the guessed low and
-			//	normal, use what we see.
-			//	- If we see less sources then the guessed low,
-			//	adjust network accounts for 100%, we account for
-			//	0% with what we see and make sure we are still
-			//	above the normal.
-			// For high guess
-			//	Adjust 100% network and 0% what we see.
+			// Low and normal guesses: use what we see when it exceeds them; when we see
+			// fewer than the low guess, credit the network with 100% and what we see
+			// with 0%, keeping the result above normal. The high guess always credits
+			// the network with 100%.
 			if (n < 20) {
-				if ( count[i] < m_nCompleteSourcesCount ) {
+				if (count[i] < m_nCompleteSourcesCount) {
 					m_nCompleteSourcesCountLo = m_nCompleteSourcesCount;
 				} else {
 					m_nCompleteSourcesCountLo = count[i];
 				}
-				m_nCompleteSourcesCount= m_nCompleteSourcesCountLo;
+				m_nCompleteSourcesCount = m_nCompleteSourcesCountLo;
 				m_nCompleteSourcesCountHi = count[j];
-				if( m_nCompleteSourcesCountHi < m_nCompleteSourcesCount ) {
+				if (m_nCompleteSourcesCountHi < m_nCompleteSourcesCount) {
 					m_nCompleteSourcesCountHi = m_nCompleteSourcesCount;
 				}
 			} else {
-			// Many sources..
-			// For low guess
-			//	Use what we see.
-			// For normal guess
-			//	Adjust network accounts for 100%, we account for
-			//	0% with what we see and make sure we are still above the low.
-			// For high guess
-			//	Adjust network accounts for 100%, we account for 0%
-			//	with what we see and make sure we are still above the normal.
+				// Many sources. Low guess: use what we see. Normal and high
+				// guesses: credit the network with 100% and what we see with 0%,
+				// keeping each above the previous tier.
 
 				m_nCompleteSourcesCountLo = m_nCompleteSourcesCount;
 				m_nCompleteSourcesCount = count[j];
-				if( m_nCompleteSourcesCount < m_nCompleteSourcesCountLo ) {
+				if (m_nCompleteSourcesCount < m_nCompleteSourcesCountLo) {
 					m_nCompleteSourcesCount = m_nCompleteSourcesCountLo;
 				}
-				m_nCompleteSourcesCountHi= count[k];
-				if( m_nCompleteSourcesCountHi < m_nCompleteSourcesCount ) {
+				m_nCompleteSourcesCountHi = count[k];
+				if (m_nCompleteSourcesCountHi < m_nCompleteSourcesCount) {
 					m_nCompleteSourcesCountHi = m_nCompleteSourcesCount;
 				}
 			}
 		}
 		m_nCompleteSourcesTime = time(NULL) + (60);
+		// EC exports the three CompleteSourcesCount{,Lo,Hi} fields; they
+		// were just recomputed above.
+		MarkECChanged();
 	}
 
 	Notify_SharedFilesUpdateItem(this);
 }
 
-
-void CKnownFile::UpdateUpPartsFrequency( CUpDownClient* client, bool increment )
+void CKnownFile::UpdateUpPartsFrequency(CUpDownClient *client, bool increment)
 {
-	if ( m_AvailPartFrequency.size() != GetPartCount() ) {
+	if (m_AvailPartFrequency.size() != GetPartCount()) {
 		m_AvailPartFrequency.clear();
 		m_AvailPartFrequency.insert(m_AvailPartFrequency.begin(), GetPartCount(), 0);
-		if ( !increment ) {
+		if (!increment) {
 			return;
 		}
 	}
 
-	const BitVector& freq = client->GetUpPartStatus();
+	const BitVector &freq = client->GetUpPartStatus();
 	unsigned int size = freq.size();
-	if ( size != m_AvailPartFrequency.size() ) {
+	if (size != m_AvailPartFrequency.size()) {
 		return;
 	}
 
-	if ( increment ) {
-		for ( unsigned int i = 0; i < size; ++i ) {
-			if ( freq.get(i) ) {
+	if (increment) {
+		for (unsigned int i = 0; i < size; ++i) {
+			if (freq.get(i)) {
 				m_AvailPartFrequency[i]++;
 			}
 		}
 	} else {
-		for ( unsigned int i = 0; i < size; ++i ) {
-			if ( freq.get(i) ) {
+		for (unsigned int i = 0; i < size; ++i) {
+			if (freq.get(i)) {
 				m_AvailPartFrequency[i]--;
 			}
 		}
 	}
 }
 
-void CKnownFile::ClearPriority() {
-	if ( !m_bAutoUpPriority ) return;
-	m_iUpPriority = ( m_bAutoUpPriority ) ? PR_HIGH : PR_NORMAL;
+void CKnownFile::ClearPriority()
+{
+	if (!m_bAutoUpPriority)
+		return;
+	m_iUpPriority = (m_bAutoUpPriority) ? PR_HIGH : PR_NORMAL;
 	UpdateAutoUpPriority();
 }
 
-static void GuessAndRemoveExt(CPath& name)
+static void GuessAndRemoveExt(CPath &name)
 {
 	wxString ext = name.GetExt();
 
@@ -1523,21 +1727,22 @@ static void GuessAndRemoveExt(CPath& name)
 		if (name.GetExt() == "tar") {
 			name = name.RemoveExt();
 		}
-	// might be an extension if length == 3
-	// and also remove some common non-three-character extensions
-	} else if (ext.Length() == 3  ||
-		   ext == "7z"   ||
-		   ext == "rm"   ||
-		   ext == "jpeg" ||
-		   ext == "mpeg"
-		   ) {
+		// might be an extension if length == 3
+		// and also remove some common non-three-character extensions
+	} else if (ext.Length() == 3 || ext == "7z" || ext == "rm" || ext == "jpeg" || ext == "mpeg") {
 		name = name.RemoveExt();
 	}
 }
 
-void CKnownFile::SetFileName(const CPath& filename)
+void CKnownFile::SetFileName(const CPath &filename)
 {
 	CAbstractFile::SetFileName(filename);
+	// Invalidate the cached EC ed2k link; SetFileName is the only event that affects the link
+	// body in normal operation. Lazy-rebuilt on the next GetCachedED2kLinkBase() call.
+	m_cachedED2kLinkBase.clear();
+	// EC exports the filename printable (EC_TAG_PARTFILE_NAME) and the
+	// ed2k:// link, which is filename-derived.
+	MarkECChanged();
 	wordlist.clear();
 	// Don't publish extension. That'd kill the node indexing e.g. "avi".
 	CPath tmpName = GetFileName();
@@ -1545,23 +1750,55 @@ void CKnownFile::SetFileName(const CPath& filename)
 	Kademlia::CSearchManager::GetWords(tmpName.GetPrintable(), &wordlist);
 }
 
+const wxString &CKnownFile::GetCachedED2kLinkBase() const
+{
+	if (m_cachedED2kLinkBase.IsEmpty()) {
+		// CreateED2kLink with add_source=false produces just the base ed2k:// URI. The
+		// expensive work (filename Cleanup, several CFormat substitutions) lives entirely
+		// in this build and is what we amortise across every EC GET_SHARED_FILES /
+		// GET_UPDATE response touching this file.
+		m_cachedED2kLinkBase = theApp->CreateED2kLink(this, false /*add_source*/);
+	}
+	return m_cachedED2kLinkBase;
+}
+
+wxString CKnownFile::GetED2kLinkForEC(bool add_source) const
+{
+	const wxString &base = GetCachedED2kLinkBase();
+	if (!add_source) {
+		return base;
+	}
+	// Append the |sources,IP:port|/ suffix. Not cached: IP, port and connection state change
+	// independently of the file, and the invalidation surface is not worth it for one short
+	// CFormat. Mirrors the suffix branch of CamuleAppCommon::CreateED2kLink.
+	if (!theApp->IsConnected() || theApp->IsFirewalled()) {
+		// CreateED2kLink would log a warning here ("can't add yourself as a source ...
+		// while having a lowid"); the EC path stays quiet -- the caller already gated
+		// add_source on IsConnectedED2K && !IsLowID, so reaching here means the state
+		// shifted since. Return the base.
+		return base;
+	}
+	uint32 clientID = theApp->GetID();
+	return base + CFormat("|sources,%u.%u.%u.%u:%u|/") % (clientID & 0xff) % ((clientID >> 8) & 0xff) %
+			      ((clientID >> 16) & 0xff) % ((clientID >> 24) & 0xff) % thePrefs::GetPort();
+}
+
 #endif // CLIENT_GUI
 
-//For File Comment //
+// For File Comment //
 void CKnownFile::LoadComment() const
 {
-	#ifndef CLIENT_GUI
+#ifndef CLIENT_GUI
 	wxString strCfgPath = "/" + m_abyFileHash.Encode() + "/";
 
-	wxConfigBase* cfg = wxConfigBase::Get();
+	wxConfigBase *cfg = wxConfigBase::Get();
 
-	m_strComment = cfg->Read( strCfgPath + "Comment", "");
-	m_iRating = cfg->Read( strCfgPath + "Rate", 0l);
-	#endif
+	m_strComment = cfg->Read(strCfgPath + "Comment", "");
+	m_iRating = cfg->Read(strCfgPath + "Rate", 0l);
+#endif
 
 	m_bCommentLoaded = true;
 }
-
 
 wxString CKnownFile::GetAICHMasterHash() const
 {
@@ -1576,28 +1813,38 @@ wxString CKnownFile::GetAICHMasterHash() const
 #endif
 }
 
-
 bool CKnownFile::HasProperAICHHashSet() const
 {
 #ifdef CLIENT_GUI
 	return m_AICHMasterHash.Length() != 0;
 #else
-	return m_pAICHHashSet->HasValidMasterHash() &&
-		(m_pAICHHashSet->GetStatus() == AICH_HASHSETCOMPLETE ||
-		 m_pAICHHashSet->GetStatus() == AICH_VERIFIED);
+	return m_pAICHHashSet->HasValidMasterHash() && (m_pAICHHashSet->GetStatus() == AICH_HASHSETCOMPLETE ||
+							       m_pAICHHashSet->GetStatus() == AICH_VERIFIED);
 #endif
+}
+
+void CKnownFile::SetHashingProgress(uint16 val) const
+{
+	if (m_hashingProgress != val) {
+		m_hashingProgress = val;
+		const_cast<CKnownFile *>(this)->MarkECChanged();
+	}
+	Notify_SharedFilesUpdateItem(const_cast<CKnownFile *>(this));
 }
 
 wxString CKnownFile::GetFeedback() const
 {
-	return	  wxString(_("File name")) + ": " + GetFileName().GetPrintable() + "\n"
-		+ _("File size") + ": " + CastItoXBytes(GetFileSize()) + "\n"
-		+ _("Share ratio") + wxString(CFormat(": %.2f%%\n") % (((double)statistic.GetAllTimeTransferred() / (double)GetFileSize()) * 100.0))
-		+ _("Uploaded") + ": " + CastItoXBytes(statistic.GetTransferred()) + " (" + CastItoXBytes(statistic.GetAllTimeTransferred()) + ")\n"
-		+ _("Requested") + wxString(CFormat(": %u (%u)\n") % statistic.GetRequests() % statistic.GetAllTimeRequests())
-		+ _("Accepted") + wxString(CFormat(": %u (%u)\n") % statistic.GetAccepts() % statistic.GetAllTimeAccepts())
-		+ _("On Queue") + wxString(CFormat(": %u\n") % GetQueuedCount())
-		+ _("Complete sources") + wxString(CFormat(": %u\n") % m_nCompleteSourcesCount);
+	return wxString(_("File name")) + ": " + GetFileName().GetPrintable() + "\n" + _("File size") + ": " +
+	       CastItoXBytes(GetFileSize()) + "\n" + _("Share ratio") +
+	       wxString(CFormat(": %.2f%%\n") %
+			(((double)statistic.GetAllTimeTransferred() / (double)GetFileSize()) * 100.0)) +
+	       _("Uploaded") + ": " + CastItoXBytes(statistic.GetTransferred()) + " (" +
+	       CastItoXBytes(statistic.GetAllTimeTransferred()) + ")\n" + _("Requested") +
+	       wxString(CFormat(": %u (%u)\n") % statistic.GetRequests() % statistic.GetAllTimeRequests()) +
+	       _("Accepted") +
+	       wxString(CFormat(": %u (%u)\n") % statistic.GetAccepts() % statistic.GetAllTimeAccepts()) +
+	       _("On Queue") + wxString(CFormat(": %u\n") % GetQueuedCount()) + _("Complete sources") +
+	       wxString(CFormat(": %u\n") % m_nCompleteSourcesCount);
 }
 
 // File_checked_for_headers

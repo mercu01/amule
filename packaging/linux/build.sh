@@ -18,6 +18,9 @@ commands:
                              arch: host (default) | x86_64 | aarch64
   flatpak [arch]             produce .flatpak bundle in dist/
                              arch: host (default) | x86_64 | aarch64
+  static [arch]              produce a fully static musl daemon tarball
+                             (amuled + amulecmd + amuleapi) in dist/
+                             arch: host (default) | x86_64 | aarch64
   validate [arch]            run amuled --version inside a fixed matrix
                              of distro Docker images to catch lib-load
                              regressions. arch: host (default) only —
@@ -90,20 +93,56 @@ build_appimage() {
             exit 1
         fi
     fi
-    docker build \
+    # Optional buildx layer cache, mirroring the static track. CI sets
+    # APPIMAGE_CACHE_SCOPE for non-release runs so the wxWidgets, pupnp and
+    # appindicator layers persist across runs -- wx alone is minutes of
+    # compile that no ccache covers, because it happens inside the image
+    # build. Unset = plain build, so release (workflow_call) builds
+    # cold-compile, same rule as the static track.
+    local -a cache_args=()
+    if [[ -n "${APPIMAGE_CACHE_SCOPE:-}" ]]; then
+        cache_args+=(--cache-from "type=gha,scope=${APPIMAGE_CACHE_SCOPE}")
+        cache_args+=(--cache-to "type=gha,mode=max,scope=${APPIMAGE_CACHE_SCOPE}")
+    fi
+
+    # buildx rather than plain `docker build`: the gha cache backend needs
+    # it. --load puts the image in the local daemon, which the docker run
+    # below requires; it is a no-op on the default driver, so local dev
+    # builds are unaffected.
+    docker buildx build \
         --platform "${docker_platform}" \
         --build-arg "UBUNTU_BASE=${UBUNTU_BASE}" \
         --build-arg "WX_VERSION=${WX_VERSION}" \
         --build-arg "WX_SHA256=${WX_SHA256}" \
         --build-arg "LINUXDEPLOY_VERSION=${LINUXDEPLOY_VERSION}" \
         --build-arg "LINUXDEPLOY_GTK_SHA=${LINUXDEPLOY_GTK_SHA}" \
+        --build-arg "LIBUPNP_VERSION=${LIBUPNP_VERSION}" \
+        --build-arg "LIBUPNP_TARBALL_URL=${LIBUPNP_TARBALL_URL}" \
+        --build-arg "LIBUPNP_SHA256=${LIBUPNP_SHA256}" \
+        --build-arg "APPINDICATOR_VERSION=${APPINDICATOR_VERSION}" \
+        --build-arg "APPINDICATOR_TARBALL_URL=${APPINDICATOR_TARBALL_URL}" \
+        --build-arg "APPINDICATOR_SHA256=${APPINDICATOR_SHA256}" \
         -t "${image_tag}" \
+        "${cache_args[@]}" \
+        --load \
         "${SCRIPT_DIR}/appimage"
 
     echo "==> Building AppImage (${target_arch})"
     # HOST_UID/HOST_GID let the in-container script chown the produced
     # artifact back to the invoking user — Docker would otherwise leave
     # dist/ owned by root.
+    # CCACHE_DIR: if set on the host, mount it at /ccache inside the
+    # container and tell ccache (installed in the Dockerfile) to use
+    # that path. CMakeLists.txt auto-detects ccache and wraps cmake's
+    # CMAKE_<LANG>_COMPILER_LAUNCHER, so the build sees the cache
+    # without any further wiring. When CCACHE_DIR is unset (local dev
+    # users who haven't opted into caching), no mount happens and the
+    # container build runs without ccache — same wall-clock as before.
+    local -a ccache_args=()
+    if [[ -n "${CCACHE_DIR:-}" ]]; then
+        mkdir -p "${CCACHE_DIR}"
+        ccache_args+=(-v "${CCACHE_DIR}:/ccache" -e "CCACHE_DIR=/ccache")
+    fi
     docker run --rm \
         --platform "${docker_platform}" \
         --device /dev/fuse \
@@ -112,6 +151,7 @@ build_appimage() {
         -e "HOST_UID=$(id -u)" \
         -e "HOST_GID=$(id -g)" \
         -v "${REPO_ROOT}:/work" \
+        "${ccache_args[@]}" \
         "${image_tag}"
 }
 
@@ -171,22 +211,157 @@ build_flatpak() {
 
     echo "==> flatpak-builder --arch=${target_arch} ${manifest} (FLATPAK_BUILDER_N_JOBS=${jobs})"
     cd "${SCRIPT_DIR}/flatpak"
+    # --ccache enables ccache inside the sandbox; the cache lives at
+    # ${CCACHE_DIR} when that env var is an absolute path, otherwise at
+    # <state-dir>/ccache (default state-dir = <cwd>/.flatpak-builder).
+    # CI sets CCACHE_DIR to a workspace path shared with the other
+    # packaging jobs so a single actions/cache entry persists across runs.
+    # Without --ccache the sandbox build doesn't see ccache even if the
+    # host has one installed (the sandbox is intentionally isolated).
     FLATPAK_BUILDER_N_JOBS="${jobs}" flatpak-builder --user --force-clean \
         --arch="${target_arch}" \
+        --ccache \
         --repo="${repodir}" \
         "${statedir}" "${manifest}"
 
     # Bundle to a single .flatpak file in dist/. Includes the version
     # string + arch in the filename so dist/ ends up with one bundle
     # per (arch, version) combo, parallel to the AppImage layout.
+    # Filename uses the Windows-style x64 / arm64 arch label (#764) so
+    # automation can pin by string across platforms; the --arch flag
+    # passed to flatpak still uses the upstream x86_64 / aarch64 spelling.
     local version
     version=$(cd "${REPO_ROOT}" && git describe --tags --always --dirty 2>/dev/null || echo "snapshot")
-    local bundle="${artifact_dir}/aMule-${version}-${target_arch}.flatpak"
+    local arch_label
+    case "${target_arch}" in
+        x86_64)  arch_label=x64   ;;
+        aarch64) arch_label=arm64 ;;
+        *)       arch_label="${target_arch}" ;;
+    esac
+    local bundle="${artifact_dir}/aMule-${version}-Linux-${arch_label}.flatpak"
     echo "==> Bundling ${bundle}"
     flatpak build-bundle --arch="${target_arch}" \
         "${repodir}" "${bundle}" "${APP_ID}" "${AMULE_REVISION}"
 
     echo "==> Done: ${bundle}"
+}
+
+build_static() {
+    # Fully static amuled/amulecmd/amuleapi (musl/Alpine). Unlike the
+    # AppImage track (toolchain image + docker run over a repo mount), this
+    # COPYs the checkout into the build and exports the binaries from a
+    # scratch stage via buildx --output. Versions come from versions.env.
+    local arch_in="${1:-host}"
+    local target_arch
+    case "${arch_in}" in
+        host)    target_arch="$(uname -m)" ;;
+        x86_64)  target_arch=x86_64 ;;
+        aarch64) target_arch=aarch64 ;;
+        *)       echo "fatal: unsupported arch '${arch_in}' (choose host|x86_64|aarch64)" >&2; exit 1 ;;
+    esac
+
+    local docker_platform arch_label
+    case "${target_arch}" in
+        x86_64)  docker_platform=linux/amd64; arch_label=x64   ;;
+        aarch64) docker_platform=linux/arm64; arch_label=arm64 ;;
+    esac
+
+    # Pre-flight: cross-arch builds need tonistiigi/binfmt registered.
+    if [ "${target_arch}" != "$(uname -m)" ]; then
+        if ! docker run --rm --platform "${docker_platform}" alpine:latest /bin/true 2>/dev/null; then
+            echo "fatal: cross-arch build requested (target=${target_arch}, host=$(uname -m)) but binfmt not registered." >&2
+            echo "       run once on this host: $0 setup-cross-arch" >&2
+            exit 1
+        fi
+    fi
+
+    local artifact_dir="${REPO_ROOT}/dist"
+    mkdir -p "${artifact_dir}"
+    local outdir
+    outdir="$(mktemp -d)"
+
+    # Optional buildx layer cache — the ccache analogue for this track.
+    # CI sets STATIC_CACHE_SCOPE for non-release runs so the dep layers
+    # (Crypto++ / wxWidgets / pupnp / apk) persist via the gha backend;
+    # unset = plain build, so release (workflow_call) builds cold-compile.
+    local -a cache_args=()
+    if [[ -n "${STATIC_CACHE_SCOPE:-}" ]]; then
+        cache_args+=(--cache-from "type=gha,scope=${STATIC_CACHE_SCOPE}")
+        cache_args+=(--cache-to "type=gha,mode=max,scope=${STATIC_CACHE_SCOPE}")
+    fi
+
+    echo "==> Building static binaries (${target_arch}, platform=${docker_platform})"
+    docker buildx build \
+        --platform "${docker_platform}" \
+        -f "${SCRIPT_DIR}/static/Dockerfile" \
+        --build-arg "ALPINE_STATIC_BASE=${ALPINE_STATIC_BASE}" \
+        --build-arg "WX_VERSION=${WX_VERSION}" \
+        --build-arg "WX_TARBALL_URL=${WX_TARBALL_URL}" \
+        --build-arg "WX_SHA256=${WX_SHA256}" \
+        --build-arg "CRYPTOPP_TAG_SUFFIX=${CRYPTOPP_TAG_SUFFIX}" \
+        --build-arg "LIBUPNP_VERSION=${LIBUPNP_VERSION}" \
+        --build-arg "LIBUPNP_TARBALL_URL=${LIBUPNP_TARBALL_URL}" \
+        --build-arg "LIBUPNP_SHA256=${LIBUPNP_SHA256}" \
+        --build-arg "APPINDICATOR_VERSION=${APPINDICATOR_VERSION}" \
+        --build-arg "APPINDICATOR_TARBALL_URL=${APPINDICATOR_TARBALL_URL}" \
+        --build-arg "APPINDICATOR_SHA256=${APPINDICATOR_SHA256}" \
+        "${cache_args[@]}" \
+        --output "type=local,dest=${outdir}" \
+        "${REPO_ROOT}"
+
+    # Belt-and-suspenders: the Dockerfile already gates on this, re-check here.
+    local b
+    for b in amuled amulecmd amuleapi; do
+        file "${outdir}/${b}" | grep -q "statically linked" \
+            || { echo "fatal: ${b} is not statically linked" >&2; exit 1; }
+    done
+
+    # Filename mirrors the AppImage / Flatpak layout: one tarball per
+    # (arch, version) using the x64 / arm64 label (#764).
+    local version
+    version=$(cd "${REPO_ROOT}" && git describe --tags --always --dirty 2>/dev/null || echo "snapshot")
+    local stem="aMule-${version}-Linux-${arch_label}-static"
+    mkdir -p "${outdir}/${stem}"
+    cp "${outdir}/amuled" "${outdir}/amulecmd" "${outdir}/amuleapi" "${outdir}/${stem}/"
+    cp "${REPO_ROOT}/LICENSE.md" "${REPO_ROOT}/docs/THIRDPARTY.md" "${outdir}/${stem}/"
+    cp -R "${outdir}/licenses" "${outdir}/${stem}/"
+
+    # The WebUI ships inside this bundle. amuleapi serves no assets of its
+    # own, so a static-binary operator who fetched this tarball had a daemon
+    # that answered /api/v1 and nothing on /, and had to find a separate
+    # download to fix it -- which is why that separate amuleapi-frontend zip
+    # existed and why it no longer needs to. amuleapi finds this copy on its own because it
+    # looks next to its own executable (ResolveDefaultStaticDir), so the
+    # directory name here is load-bearing -- it must stay `amuleapi-static`.
+    local webui="${outdir}/${stem}/amuleapi-static"
+    mkdir -p "${webui}"
+    cp -R "${REPO_ROOT}/src/webapi/static/." "${webui}/"
+
+    # Same guard the frontend-zip job uses: compare against git rather than
+    # spot-checking filenames, so a new view, dictionary or image is covered
+    # the day it lands instead of the day someone remembers to extend a list.
+    local tracked packed
+    tracked=$(cd "${REPO_ROOT}" && git ls-files src/webapi/static | wc -l | tr -d ' ')
+    packed=$(find "${webui}" -type f | wc -l | tr -d ' ')
+    if [ "${packed}" -ne "${tracked}" ]; then
+        echo "fatal: bundled WebUI has ${packed} files, git tracks ${tracked}" >&2
+        exit 1
+    fi
+    # An entry point that cannot load fails in the browser rather than here.
+    local required
+    for required in index.html css/app.css js/app.js; do
+        if [ ! -s "${webui}/${required}" ]; then
+            echo "fatal: bundled WebUI is missing ${required}" >&2
+            exit 1
+        fi
+    done
+    echo "==> Bundled WebUI: ${packed} files"
+
+    local tarball="${artifact_dir}/${stem}.tar.gz"
+    echo "==> Bundling ${tarball}"
+    tar -czf "${tarball}" -C "${outdir}" "${stem}"
+    rm -rf "${outdir}"
+    echo "==> Done: ${tarball}"
 }
 
 setup_cross_arch() {
@@ -273,8 +448,16 @@ validate_appimage() {
     # Find the matching AppImage in dist/ — accepts the version-bearing
     # filename produced by build_appimage. -t sorts by mtime newest-first
     # so iterating builds in the same dist/ always validates the latest.
+    # The release-asset filename uses x64 / arm64 (#764), not the uname
+    # spelling, so translate before matching.
+    local arch_label
+    case "${target_arch}" in
+        x86_64)  arch_label=x64   ;;
+        aarch64) arch_label=arm64 ;;
+        *)       arch_label="${target_arch}" ;;
+    esac
     local appimage
-    appimage=$(ls -t "${REPO_ROOT}/dist/aMule-"*"-${target_arch}.AppImage" 2>/dev/null | head -1)
+    appimage=$(ls -t "${REPO_ROOT}/dist/aMule-"*"-Linux-${arch_label}.AppImage" 2>/dev/null | head -1)
     [ -n "${appimage}" ] || {
         echo "fatal: no AppImage found in ${REPO_ROOT}/dist/ matching arch ${target_arch}" >&2
         echo "       run 'packaging/linux/build.sh appimage ${arch_in}' first" >&2
@@ -345,6 +528,7 @@ validate_appimage() {
 case "${target}" in
     appimage)                build_appimage "${1:-}" ;;
     flatpak)                 build_flatpak "${1:-}" ;;
+    static)                  build_static "${1:-}" ;;
     render-flatpak-manifest) render_flatpak_manifest ;;
     validate)                validate_appimage "${1:-}" ;;
     all)                     build_all ;;

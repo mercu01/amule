@@ -23,13 +23,15 @@
  *  along with this program; if not, write to the
  *  Free Software Foundation, Inc.,
  *  51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
-*/
+ */
 
 #ifndef CAS_FUNCTIONS_H
 #define CAS_FUNCTIONS_H
 
 char *get_path(const char *file);
 char *get_amule_path(const char *file, int force_directory, const char *cmdline_path);
+char *get_data_path(const char *file);
+char *get_default_font(void);
 char *convbytes(char *input);
 char *timeconv(char *input);
 void replace(char *tmpl, const char *search, const char *replace);

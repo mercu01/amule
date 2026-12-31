@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -24,12 +24,12 @@
 //
 
 #ifndef PARTFILECONVERT_H
-#if !defined __need_convertinfo
-#	define PARTFILECONVERT_H
+#if !defined NEED_CONVERTINFO
+#define PARTFILECONVERT_H
 #endif
 
-#if !defined __have_convertinfo && (defined __need_convertinfo || defined PARTFILECONVERT_H)
-#define __have_convertinfo
+#if !defined HAVE_CONVERTINFO && (defined NEED_CONVERTINFO || defined PARTFILECONVERT_H)
+#define HAVE_CONVERTINFO
 
 #include "Constants.h"
 #include "Types.h"
@@ -37,19 +37,20 @@
 
 struct ConvertJob;
 
-struct ConvertInfo {
-	unsigned	id;
-	CPath		folder;
-	CPath		filename;
-	wxString	filehash;
-	ConvStatus	state;
-	uint32_t	size;
-	uint32_t	spaceneeded;
+struct ConvertInfo
+{
+	unsigned id;
+	CPath folder;
+	CPath filename;
+	wxString filehash;
+	ConvStatus state;
+	uint32_t size;
+	uint32_t spaceneeded;
 	ConvertInfo(ConvertJob *);
 };
 
 #endif /* convertinfo */
-#undef __need_convertinfo
+#undef NEED_CONVERTINFO
 
 #ifdef PARTFILECONVERT_H
 
@@ -58,25 +59,28 @@ struct ConvertInfo {
 class CPartFileConvert : private wxThread
 {
 public:
-	static int	ScanFolderToAdd(const CPath& folder, bool deletesource = false);
-	static void	ConvertToeMule(const CPath& file, bool deletesource = false);
-	static void	StartThread();
-	static void	StopThread();
+	static int ScanFolderToAdd(const CPath &folder, bool deletesource = false);
+	static void ConvertToeMule(const CPath &file, bool deletesource = false);
+	static void StartThread();
+	static void StopThread();
 
-	static void	RemoveJob(unsigned id);
-	static void	RetryJob(unsigned id);
-	static void	ReaddAllJobs();
+	static void RemoveJob(unsigned id);
+	static void RetryJob(unsigned id);
+	static void ReaddAllJobs();
 
 private:
-	CPartFileConvert() : wxThread(wxTHREAD_DETACHED) {}
+	CPartFileConvert()
+	: wxThread(wxTHREAD_DETACHED)
+	{
+	}
 
-	static ConvStatus	performConvertToeMule(const CPath& file);
-	virtual ExitCode	Entry();
+	static ConvStatus performConvertToeMule(const CPath &file);
+	virtual ExitCode Entry();
 
-	static wxMutex			s_mutex;
-	static wxThread*		s_convertPfThread;
-	static std::list<ConvertJob*>	s_jobs;
-	static ConvertJob*		s_pfconverting;
+	static wxMutex s_mutex;
+	static wxThread *s_convertPfThread;
+	static std::list<ConvertJob *> s_jobs;
+	static ConvertJob *s_pfconverting;
 };
 
 #endif

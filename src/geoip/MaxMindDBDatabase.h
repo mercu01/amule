@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2026 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -28,34 +28,39 @@
 #include <maxminddb.h>
 #include <wx/string.h>
 
-
-// Thin RAII wrapper around libmaxminddb for IP-to-country lookups against a
-// MaxMind .mmdb database (GeoLite2-Country or equivalent). Replaces the legacy
-// libGeoIP v1 / .dat backend that MaxMind discontinued in 2019.
+// Thin RAII wrapper around libmaxminddb for IP-to-country lookups against a MaxMind .mmdb database
+// (GeoLite2-Country or equivalent). Replaces the legacy libGeoIP v1 / .dat backend MaxMind
+// discontinued in 2019.
 class CMaxMindDBDatabase
 {
 public:
 	CMaxMindDBDatabase();
 	~CMaxMindDBDatabase();
 
-	// Open the .mmdb at `path` in MMAP mode. Returns false (and logs) on failure.
+	// Open the .mmdb at `path` in MMAP mode. Returns false (and logs) on failure, including a
+	// file that opens but has no country data.
 	// Calling Open() on an already-open instance closes the previous handle first.
-	bool	Open(const wxString& path);
+	bool Open(const wxString &path);
 
-	void	Close();
+	// Validate a staged download before atomically replacing path. On failure the
+	// existing file and resolver remain available. Both paths must be on one filesystem.
+	bool Replace(const wxString &downloadPath, const wxString &path);
 
-	bool	IsOpen() const { return m_isOpen; }
+	void Close();
+
+	bool IsOpen() const { return m_isOpen; }
 
 	// Look up `ip` (IPv4 or IPv6 textual) and return the lowercased ISO 3166-1
 	// alpha-2 country code (e.g. "us"). Empty string on miss / invalid input.
-	wxString	GetCountryCode(const wxString& ip) const;
+	wxString GetCountryCode(const wxString &ip) const;
 
 private:
-	MMDB_s	m_mmdb;
-	bool	m_isOpen;
+	MMDB_s m_mmdb;
+	bool m_isOpen;
+	wxString m_path;
 
-	CMaxMindDBDatabase(const CMaxMindDBDatabase&) = delete;
-	CMaxMindDBDatabase& operator=(const CMaxMindDBDatabase&) = delete;
+	CMaxMindDBDatabase(const CMaxMindDBDatabase &) = delete;
+	CMaxMindDBDatabase &operator=(const CMaxMindDBDatabase &) = delete;
 };
 
 #endif // MAXMINDDBDATABASE_H

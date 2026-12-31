@@ -27,8 +27,7 @@
 /// 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-
-#include "config.h"			// Needed for PACKAGE
+#include "config.h" // Needed for PACKAGE
 
 #include <wx/config.h>
 #include <wx/image.h>
@@ -40,50 +39,53 @@
 #endif
 
 // Application implementation
-IMPLEMENT_APP ( WxCas )
+IMPLEMENT_APP(WxCas)
 
-bool
-WxCas::OnInit ()
+bool WxCas::OnInit()
 {
+	// Match amule (CamuleGuiBase, amule-gui.cpp): wxWidgets 3.2 added strict assertions for
+	// redundant sizer-flag combinations such as Expand() + Center(), which the wxCas UI uses
+	// pervasively and which become fatal on distros shipping a build that asserts on them
+	// (#693, Fedora 43 / wx 3.2.8). Disable the checks until the flag uses are cleaned up.
+	wxSizerFlags::DisableConsistencyChecks();
+
 	// Used to tell wxCas to use aMule catalog
 	m_locale.Init();
-	m_locale.AddCatalog( PACKAGE );
+	m_locale.AddCatalog(PACKAGE);
 
 #if wxUSE_LIBPNG
-	wxImage::AddHandler ( new wxPNGHandler );
+	wxImage::AddHandler(new wxPNGHandler);
 #endif
 
 #if wxUSE_LIBJPEG
-	wxImage::AddHandler ( new wxJPEGHandler );
+	wxImage::AddHandler(new wxJPEGHandler);
 #endif
 
 #ifdef __WINDOWS__
-	SetPrintMode ( wxPRINT_WINDOWS );
+	SetPrintMode(wxPRINT_WINDOWS);
 #else
-	SetPrintMode ( wxPRINT_POSTSCRIPT );
+	SetPrintMode(wxPRINT_POSTSCRIPT);
 #endif
 
 	// Prefs
 	wxConfigBase::Get();
 
 	// Main Frame
-	m_frame = new WxCasFrame ( _( "wxCas, aMule Online Statistics" ) );
+	m_frame = new WxCasFrame(_("wxCas, aMule Online Statistics"));
 
 	// Show all
-	m_frame->Show ( TRUE );
-	SetTopWindow ( m_frame );
+	m_frame->Show(TRUE);
+	SetTopWindow(m_frame);
 	return true;
 }
 
-int
-WxCas::OnExit()
+int WxCas::OnExit()
 {
-	delete wxConfigBase::Set( ( wxConfigBase * ) NULL );
+	delete wxConfigBase::Set((wxConfigBase *)NULL);
 	return 0;
 }
 
-WxCasFrame *
-WxCas::GetMainFrame () const
+WxCasFrame *WxCas::GetMainFrame() const
 {
 	return m_frame;
 }

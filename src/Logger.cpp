@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2005-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,6 +23,8 @@
 //
 
 #include "Logger.h"
+
+#include <common/MuleDebug.h> // Needed for ReserveCrashFd
 #include "amule.h"
 #include "Preferences.h"
 #include <common/Macros.h>
@@ -33,67 +35,64 @@
 #include <wx/sstream.h>
 #include <wx/filename.h>
 
-
 wxDEFINE_EVENT(MULE_EVT_LOGLINE, wxEvent);
 
-CDebugCategory g_debugcats[] = {
-	CDebugCategory( logGeneral,		"General" ),
-	CDebugCategory( logHasher,		"Hasher" ),
-	CDebugCategory( logClient,		"ED2k Client" ),
-	CDebugCategory( logLocalClient,		"Local Client Protocol" ),
-	CDebugCategory( logRemoteClient,	"Remote Client Protocol" ),
-	CDebugCategory( logPacketErrors,	"Packet Parsing Errors" ),
-	CDebugCategory( logCFile,		"CFile" ),
-	CDebugCategory( logFileIO,		"FileIO" ),
-	CDebugCategory( logZLib,		"ZLib" ),
-	CDebugCategory( logAICHThread,		"AICH-Hasher" ),
-	CDebugCategory( logAICHTransfer,	"AICH-Transfer" ),
-	CDebugCategory( logAICHRecovery,	"AICH-Recovery" ),
-	CDebugCategory( logListenSocket,	"ListenSocket" ),
-	CDebugCategory( logCredits,		"Credits" ),
-	CDebugCategory( logClientUDP,		"ClientUDPSocket" ),
-	CDebugCategory( logDownloadQueue,	"DownloadQueue" ),
-	CDebugCategory( logIPFilter,		"IPFilter" ),
-	CDebugCategory( logKnownFiles,		"KnownFileList" ),
-	CDebugCategory( logPartFile,		"PartFiles" ),
-	CDebugCategory( logSHAHashSet,		"SHAHashSet" ),
-	CDebugCategory( logServer,		"Servers" ),
-	CDebugCategory( logProxy,		"Proxy" ),
-	CDebugCategory( logSearch,		"Searching" ),
-	CDebugCategory( logServerUDP,		"ServerUDP" ),
-	CDebugCategory( logClientKadUDP,	"Client Kademlia UDP" ),
-	CDebugCategory( logKadSearch,		"Kademlia Search" ),
-	CDebugCategory( logKadRouting,		"Kademlia Routing" ),
-	CDebugCategory( logKadIndex,		"Kademlia Indexing" ),
-	CDebugCategory( logKadMain,		"Kademlia Main Thread" ),
-	CDebugCategory( logKadPrefs,		"Kademlia Preferences" ),
-	CDebugCategory( logPfConvert,		"PartFileConvert" ),
-	CDebugCategory( logMuleUDP,		"MuleUDPSocket" ),
-	CDebugCategory( logThreads,		"ThreadScheduler" ),
-	CDebugCategory( logUPnP,		"Universal Plug and Play" ),
-	CDebugCategory( logKadUdpFwTester,	"Kademlia UDP Firewall Tester" ),
-	CDebugCategory( logKadPacketTracking,	"Kademlia Packet Tracking" ),
-	CDebugCategory( logKadEntryTracking,	"Kademlia Entry Tracking" ),
-	CDebugCategory( logEC,			"External Connect" ),
-	CDebugCategory( logHTTP,		"HTTP" ),
-	CDebugCategory( logAsio,		"Asio Sockets" )
-};
-
+CDebugCategory g_debugcats[] = { CDebugCategory(logGeneral, "General"),
+	CDebugCategory(logHasher, "Hasher"),
+	CDebugCategory(logClient, "ED2k Client"),
+	CDebugCategory(logLocalClient, "Local Client Protocol"),
+	CDebugCategory(logRemoteClient, "Remote Client Protocol"),
+	CDebugCategory(logPacketErrors, "Packet Parsing Errors"),
+	CDebugCategory(logCFile, "CFile"),
+	CDebugCategory(logFileIO, "FileIO"),
+	CDebugCategory(logZLib, "ZLib"),
+	CDebugCategory(logAICHThread, "AICH-Hasher"),
+	CDebugCategory(logAICHTransfer, "AICH-Transfer"),
+	CDebugCategory(logAICHRecovery, "AICH-Recovery"),
+	CDebugCategory(logListenSocket, "ListenSocket"),
+	CDebugCategory(logCredits, "Credits"),
+	CDebugCategory(logClientUDP, "ClientUDPSocket"),
+	CDebugCategory(logDownloadQueue, "DownloadQueue"),
+	CDebugCategory(logIPFilter, "IPFilter"),
+	CDebugCategory(logKnownFiles, "KnownFileList"),
+	CDebugCategory(logPartFile, "PartFiles"),
+	CDebugCategory(logSHAHashSet, "SHAHashSet"),
+	CDebugCategory(logServer, "Servers"),
+	CDebugCategory(logProxy, "Proxy"),
+	CDebugCategory(logSearch, "Searching"),
+	CDebugCategory(logServerUDP, "ServerUDP"),
+	CDebugCategory(logClientKadUDP, "Client Kademlia UDP"),
+	CDebugCategory(logKadSearch, "Kademlia Search"),
+	CDebugCategory(logKadRouting, "Kademlia Routing"),
+	CDebugCategory(logKadIndex, "Kademlia Indexing"),
+	CDebugCategory(logKadMain, "Kademlia Main Thread"),
+	CDebugCategory(logKadPrefs, "Kademlia Preferences"),
+	CDebugCategory(logPfConvert, "PartFileConvert"),
+	CDebugCategory(logMuleUDP, "MuleUDPSocket"),
+	CDebugCategory(logThreads, "ThreadScheduler"),
+	CDebugCategory(logUPnP, "Universal Plug and Play"),
+	CDebugCategory(logKadUdpFwTester, "Kademlia UDP Firewall Tester"),
+	CDebugCategory(logKadPacketTracking, "Kademlia Packet Tracking"),
+	CDebugCategory(logKadEntryTracking, "Kademlia Entry Tracking"),
+	CDebugCategory(logKadNodeTracking, "Kademlia Node Tracking"),
+	CDebugCategory(logEC, "External Connect"),
+	CDebugCategory(logHTTP, "HTTP"),
+	CDebugCategory(logAsio, "Asio Sockets"),
+	CDebugCategory(logMediaProbe, "Media Probe"),
+	CDebugCategory(logVerifyLocalData, "Verify Local Data") };
 
 const int categoryCount = itemsof(g_debugcats);
 
-
-
 #ifdef __DEBUG__
-bool CLogger::IsEnabled( DebugType type ) const
+bool CLogger::IsEnabled(DebugType type) const
 {
 	int index = (int)type;
 
-	if ( index >= 0 && index < categoryCount ) {
-		const CDebugCategory& cat = g_debugcats[ index ];
-		wxASSERT( type == cat.GetType() );
+	if (index >= 0 && index < categoryCount) {
+		const CDebugCategory &cat = g_debugcats[index];
+		wxASSERT(type == cat.GetType());
 
-		return ( cat.IsEnabled() && thePrefs::GetVerbose() );
+		return (cat.IsEnabled() && thePrefs::GetVerbose());
 	}
 
 	wxFAIL;
@@ -101,30 +100,26 @@ bool CLogger::IsEnabled( DebugType type ) const
 }
 #endif
 
-
-void CLogger::SetEnabled( DebugType type, bool enabled )
+void CLogger::SetEnabled(DebugType type, bool enabled)
 {
 	int index = (int)type;
 
-	if ( index >= 0 && index < categoryCount ) {
-		CDebugCategory& cat = g_debugcats[ index ];
-		wxASSERT( type == cat.GetType() );
+	if (index >= 0 && index < categoryCount) {
+		CDebugCategory &cat = g_debugcats[index];
+		wxASSERT(type == cat.GetType());
 
-		cat.SetEnabled( enabled );
+		cat.SetEnabled(enabled);
 	} else {
 		wxFAIL;
 	}
 }
-
 
 void CLogger::SetVerbose(bool verbose)
 {
 	thePrefs::SetVerbose(verbose);
 }
 
-
-void CLogger::AddLogLine(
-	const wxString& DEBUG_ONLY(file),
+void CLogger::AddLogLine(const wxString &DEBUG_ONLY(file),
 	int DEBUG_ONLY(line),
 	bool critical,
 	DebugType type,
@@ -133,7 +128,7 @@ void CLogger::AddLogLine(
 	bool toGUI)
 {
 	wxString msg(str);
-// handle Debug messages
+	// handle Debug messages
 	if (type != logStandard) {
 		if (!critical && !IsEnabled(type)) {
 			return;
@@ -144,8 +139,8 @@ void CLogger::AddLogLine(
 		}
 		int index = (int)type;
 
-		if ( index >= 0 && index < categoryCount ) {
-			const CDebugCategory& cat = g_debugcats[ index ];
+		if (index >= 0 && index < categoryCount) {
+			const CDebugCategory &cat = g_debugcats[index];
 			wxASSERT(type == cat.GetType());
 
 			msg = cat.GetName() + ": " + msg;
@@ -156,7 +151,8 @@ void CLogger::AddLogLine(
 
 #ifdef __DEBUG__
 	if (line) {
-		msg = file.AfterLast(wxFileName::GetPathSeparator()).AfterLast('/') << "(" << line << "): " + msg;
+		msg = file.AfterLast(wxFileName::GetPathSeparator()).AfterLast('/')
+		      << "(" << line << "): " + msg;
 	}
 #endif
 
@@ -170,45 +166,43 @@ void CLogger::AddLogLine(
 	}
 }
 
-
 void CLogger::AddLogLine(
-	const wxString &file,
-	int line,
-	bool critical,
-	DebugType type,
-	const std::ostringstream &msg)
+	const wxString &file, int line, bool critical, DebugType type, const std::ostringstream &msg)
 {
 	AddLogLine(file, line, critical, type, wxString(char2unicode(msg.str().c_str())));
 }
 
-
-const CDebugCategory& CLogger::GetDebugCategory( int index )
+const CDebugCategory &CLogger::GetDebugCategory(int index)
 {
-	wxASSERT( index >= 0 && index < categoryCount );
+	// wxCHECK rather than wxASSERT so a release build returns a safe fallback on out-of-range
+	// instead of reading past the array; the debug-build assert + abort is unchanged.
+	wxCHECK_MSG(index >= 0 && index < categoryCount,
+		g_debugcats[0],
+		"CLogger::GetDebugCategory: index out of range");
 
-	return g_debugcats[ index ];
+	return g_debugcats[index];
 }
-
 
 unsigned int CLogger::GetDebugCategoryCount()
 {
 	return categoryCount;
 }
 
-
-bool CLogger::OpenLogfile(const wxString & name)
+bool CLogger::OpenLogfile(const wxString &name, bool append)
 {
-	applog = new wxFFileOutputStream(name);
+	applog = new wxFFileOutputStream(name, append ? "ab" : "wb");
 	bool ret = applog->Ok();
 	if (ret) {
 		FlushApplog();
 		m_LogfileName = name;
+		// A daemon's stderr is /dev/null, so the abort handler needs a real file to write to.
+		// Reserved rather than looked up on demand: it runs from a signal handler.
+		m_crashFd = ReserveCrashFd(m_crashFd, applog->GetFile()->fp());
 	} else {
 		CloseLogfile();
 	}
 	return ret;
 }
-
 
 void CLogger::CloseLogfile()
 {
@@ -217,79 +211,102 @@ void CLogger::CloseLogfile()
 	m_LogfileName.Clear();
 }
 
-
-void CLogger::OnLoggingEvent(class CLoggingEvent& evt)
+void CLogger::OnLoggingEvent(class CLoggingEvent &evt)
 {
 	DoLines(evt.Message(), evt.IsCritical(), evt.ToStdout(), evt.ToGUI());
 }
 
-
-void CLogger::DoLines(const wxString & lines, bool critical, bool toStdout, bool toGUI)
+void CLogger::DoLines(const wxString &lines, bool critical, bool toStdout, bool toGUI)
 {
 	// Remove newspace at end
 	wxString bufferline = lines.Strip(wxString::trailing);
 
-	// Create the timestamp
 	wxString stamp = wxDateTime::Now().FormatISODate() + " " + wxDateTime::Now().FormatISOTime()
 #ifdef CLIENT_GUI
-					+ " (remote-GUI): ";
+			 + " (remote-GUI): ";
 #else
-					+ ": ";
+			 + ": ";
 #endif
 
 	// critical lines get a ! prepended, ordinary lines a blank
 	// logfile-only lines get a . to prevent transmission on EC
 	wxString prefix = !toGUI ? "." : (critical ? "!" : " ");
 
-	if ( bufferline.IsEmpty() ) {
+	if (bufferline.IsEmpty()) {
 		// If it's empty we just write a blank line with no timestamp.
 		DoLine(" \n", toStdout, toGUI);
 	} else {
 		// Split multi-line messages into individual lines
-		wxStringTokenizer tokens( bufferline, "\n" );
-		while ( tokens.HasMoreTokens() ) {
+		wxStringTokenizer tokens(bufferline, "\n");
+		while (tokens.HasMoreTokens()) {
 			wxString fullline = prefix + stamp + tokens.GetNextToken() + "\n";
 			DoLine(fullline, toStdout, toGUI);
 		}
 	}
 }
 
-
-void CLogger::DoLine(const wxString & line, bool toStdout, bool GUI_ONLY(toGUI))
+void CLogger::DoLine(const wxString &line, bool toStdout, bool GUI_ONLY(toGUI))
 {
 	{
 		wxMutexLocker lock(m_lineLock);
 		++m_count;
 
-		// write to logfile
 		m_ApplogBuf += line;
 		FlushApplog();
 
-		// write to Stdout
 		if (m_StdoutLog || toStdout) {
-			printf("%s", (const char*)unicode2char(line));
+			// `utf8_str()` instead of `unicode2char()`, so non-ASCII log content
+			// survives in stdout regardless of the process locale: `unicode2char` uses
+			// `wxConvLibc`, which collapses non-ASCII to `?` in the default `C` locale
+			// -- common in headless deployments where amuled runs without LANG or
+			// LC_ALL and never calls setlocale (#40). The on-disk log already writes
+			// UTF-8, so the two sinks now agree.
+			printf("%s", (const char *)line.utf8_str());
+			// stdout is block-buffered when it is not a TTY (pipe, file, Docker without -t).
+			fflush(stdout);
 		}
 	}
 #ifndef AMULE_DAEMON
-	// write to Listcontrol
 	if (toGUI) {
 		theApp->AddGuiLogLine(line);
 	}
 #endif
 }
 
-
 void CLogger::EmergencyLog(const wxString &message, bool closeLog)
 {
-	fprintf(stderr, "%s", (const char*)unicode2char(message));
-	m_ApplogBuf += message;
+	// Same UTF-8 sink as DoLine's stdout path (#40). Written verbatim: the console has no
+	// marker convention, and this is the copy most likely to survive whatever is going wrong.
+	fprintf(stderr, "%s", (const char *)message.utf8_str());
+
+	// The logfile copy needs the same one-character severity marker DoLine puts on every line.
+	// A remote GUI reads this log back over EC and strips one leading character per line
+	// unconditionally, so appending emergency output raw meant that strip ate a real character
+	// -- "Assertion failed" reaching the GUI as "ssertion failed". Marker "!", since this only
+	// ever carries critical output, and on each line rather than only the first.
+	//
+	// Done with an explicit pass rather than wxStringTokenizer: this text is crash and assert
+	// output, where the blank lines between the banners and the backtrace are deliberate
+	// structure and the tokenizer would eat them. One reserve and one append also keeps the
+	// work close to what it was, which matters on a path where the next instruction may never
+	// run.
+	wxString prefixed;
+	prefixed.reserve(message.length() + 16);
+	bool atLineStart = true;
+	for (const wxUniChar ch : message) {
+		if (atLineStart) {
+			prefixed += '!';
+		}
+		prefixed += ch;
+		atLineStart = (ch == '\n');
+	}
+	m_ApplogBuf += prefixed;
 	FlushApplog();
 	if (closeLog && applog) {
 		applog->Close();
 		applog = NULL;
 	}
 }
-
 
 void CLogger::FlushApplog()
 {
@@ -307,10 +324,7 @@ wxBEGIN_EVENT_TABLE(CLogger, wxEvtHandler)
 	EVT_MULE_LOGGING(CLogger::OnLoggingEvent)
 wxEND_EVENT_TABLE()
 
-
-CLoggerTarget::CLoggerTarget()
-{
-}
+CLoggerTarget::CLoggerTarget() {}
 
 void CLoggerTarget::DoLogText(const wxString &msg)
 {
@@ -339,7 +353,6 @@ CLoggerAccess::CLoggerAccess()
 	Reset();
 }
 
-
 void CLoggerAccess::Reset()
 {
 	delete m_logfile;
@@ -348,36 +361,31 @@ void CLoggerAccess::Reset()
 	m_ready = false;
 }
 
-
 CLoggerAccess::~CLoggerAccess()
 {
 	delete m_buffer;
 	delete m_logfile;
 }
 
-
-//
-// read a line of text from the logfile if available
-// (can't believe there's no library function for this >:( )
-//
+// Read a line of text from the logfile if available. (Can't believe there's no library function
+// for this >:( )
 bool CLoggerAccess::HasString()
 {
 	while (!m_ready) {
 		int c = m_logfile->GetC();
 		if (c == wxEOF) {
-			// wxFFileInputStream wraps a stdio FILE* whose EOF flag is
-			// sticky: once GetC() returns wxEOF, subsequent reads keep
-			// returning wxEOF even when amuled has appended more lines
-			// to the logfile in the meantime. Re-seek to the current
-			// position; this calls fseek() which clears the FILE*'s
-			// EOF indicator and resets the wxInputStream error state,
-			// so the next poll picks up newly appended log lines.
-			// Without this, EC clients (amuleGUI, amuleweb) display
-			// the log content captured at connection time and never
-			// see anything emitted afterwards (#215).
+			// wxFFileInputStream wraps a stdio FILE* whose EOF flag is sticky: once
+			// GetC() returns wxEOF, later reads keep returning it even after amuled has
+			// appended more lines. The old fix re-seeked to the current position to
+			// clear it, but wx 3.3 short-circuits a seek to the current offset, so EOF
+			// is never cleared and EC clients stop seeing new lines after the batch
+			// captured at connect time. Reopening gives a stream with no EOF set, and
+			// seeking back resumes at the first newly appended byte.
 			wxFileOffset pos = m_logfile->TellI();
 			if (pos != wxInvalidOffset) {
-				m_logfile->SeekI(pos);
+				delete m_logfile;
+				m_logfile = new wxFFileInputStream(theLogger.GetLogfileName());
+				m_logfile->SeekI(pos, wxFromStart);
 			}
 			break;
 		}
@@ -399,8 +407,7 @@ bool CLoggerAccess::HasString()
 	return m_ready;
 }
 
-
-bool CLoggerAccess::GetString(wxString & s)
+bool CLoggerAccess::GetString(wxString &s)
 {
 	if (!HasString()) {
 		return false;

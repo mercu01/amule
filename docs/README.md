@@ -3,8 +3,9 @@
 This document covers the end-user side of aMule: how to launch each
 tool, what to configure on first run, and where the safety footguns
 are. For an overview of the project see the
-[top-level README](../README.md). For build / install instructions see
-[INSTALL.md](INSTALL.md).
+[top-level README](../README.md). For installing the pre-built
+binaries see [INSTALL_BINARIES.md](INSTALL_BINARIES.md); for building
+from source see [INSTALL.md](INSTALL.md).
 
 
 ## What you got
@@ -19,9 +20,53 @@ under `~/.aMule/`:
 | `amulegui`  | A remote GUI that talks to a running `amuled` over the [EC protocol](EC_Protocol.md). | Drive a remote `amuled` from your desktop. |
 | `amuleweb`  | A small HTTP server that exposes a running `amuled` to a browser. | Drive a remote `amuled` from a phone or another machine without installing anything. |
 | `amulecmd`  | An interactive CLI that talks to a running `amuled`. | Scripts, headless administration, troubleshooting. |
-| `ed2k`      | A tiny helper that hands `ed2k://` URLs to a running aMule. | Click an `ed2k://` link in a browser and have aMule pick it up. |
+| `ed2k`      | A tiny helper that hands `ed2k://` and magnet links to a running aMule. | Queue links from a script or a terminal. Browsers hand clicked links to `amule` / `amulegui` themselves. |
 
 Pick `amule` if you're not sure which to use — it's the all-in-one.
+
+
+## Table columns
+
+Right-click a table heading to show or hide columns, fit their contents, or
+recover the layout. With the table focused, **Ctrl+Shift+L** opens the same menu
+(**Command+Shift+L** on macOS), including when the table has no rows.
+
+- **Show all columns (keep widths)** reveals hidden columns without changing
+  widths you have adjusted.
+- **Restore default columns and widths** restores the table's initial visibility
+  and widths. Sorting stays unchanged.
+
+At least one column remains visible. Older profiles with every column hidden
+recover a default visible column when the table opens. Search tabs share column
+changes, including recovery actions.
+
+
+## Log file location
+
+By default, `amule` and `amuled` write `logfile` in the configuration directory.
+To store logs separately, stop aMule and set a full filename in `amule.conf`:
+
+```ini
+[eMule]
+LogFilePath=/var/log/amule/logfile
+```
+
+Create the parent directory first and make it writable by the user running aMule.
+You can use a directory on a RAM-backed filesystem while keeping the configuration
+and other persistent data in their usual location.
+
+For a single run, use `amuled --log-file=/var/log/amule/logfile` (also supported
+by `amule` and `amulegui`). The command-line value overrides the saved setting
+without changing it. Relative paths are resolved against the configuration
+directory, including when using `--config-dir`.
+
+An empty or absent `LogFilePath` keeps the default location. Changes take effect
+after restart. On startup, the previous log is backed up beside the selected file
+with `.bak` appended. If that backup fails, aMule logs a warning and appends
+to the existing log instead of truncating it or stopping startup. Remote log viewing
+and reset use the selected file too.
+For `amulegui`, the setting is in `remote.conf` and controls its local log, whose
+default filename is `remotelogfile`.
 
 
 ## First-run checklist
@@ -39,11 +84,10 @@ get a *LowID*, which makes you reachable from far fewer sources.
   aMule (or use UPnP — `Preferences → Connection → UPnP enabled`).
 * **Behind a firewall**: allow inbound on those ports.
 
-The wiki has detailed walkthroughs for [getting a HighID][highid] and
-[firewall rules][firewall].
+The [network connectivity guide][network] has detailed walkthroughs for
+getting a HighID and setting up firewall rules.
 
-[highid]: https://github.com/amule-org/amule/wiki/Get-HighID
-[firewall]: https://github.com/amule-org/amule/wiki/Firewall
+[network]: https://amule-org.github.io/docs/manual/configuration/network-connectivity
 
 ### 2. Set realistic upload / download limits
 
@@ -51,12 +95,13 @@ Under `Preferences → Connection`, set the limits to roughly **80 % of
 your actual line speed** to avoid saturating the upstream and starving
 your own traffic.
 
-The values are in **kilobytes per second** (kB/s). ISP advertised speed
-is usually in **megabits per second** (Mbps); divide by 8 for kB/s.
+The values are in **kibibytes per second** (KiB/s, units of 1024 bytes).
+ISP advertised speed is usually in **megabits per second** (Mbps); to
+convert, multiply Mbps by **122**.
 
-> Example: a 100 Mbps / 20 Mbps fibre line → roughly 10000 kB/s
-> downstream and 2000 kB/s upstream. Set the *limits* to about 8000
-> down / 1600 up to stay below the line cap.
+> Example: a 100 Mbps / 20 Mbps fibre line → roughly 12200 KiB/s
+> downstream and 2440 KiB/s upstream. Set the *limits* to about 9800
+> down / 1950 up to stay below the line cap.
 
 ### 3. Pick what you share
 
@@ -94,10 +139,10 @@ amuled --full-daemon
 Connect to it from another machine with `amulegui`, `amuleweb`, or
 `amulecmd` using the same EC password.
 
-The wiki has detailed walkthroughs for
-[amuled setup](https://github.com/amule-org/amule/wiki/Amuled),
-[amuleweb](https://github.com/amule-org/amule/wiki/AMuleWeb), and
-[amulecmd](https://github.com/amule-org/amule/wiki/Amulecmd).
+The documentation has detailed walkthroughs for
+[amuled setup](https://amule-org.github.io/docs/manual/interfaces/amuled),
+[amuleweb](https://amule-org.github.io/docs/manual/interfaces/amuleweb), and
+[amulecmd](https://amule-org.github.io/docs/manual/interfaces/amulecmd).
 
 
 ## Reading the transfers window
@@ -126,6 +171,44 @@ sources have it. Switching servers, joining Kad, or simply waiting often
 turns red into blue/black over hours.
 
 
+## Verify local data of requested shared files
+
+In aMule or amulegui, open **Preferences → Files → Uploads** and set
+**Verify local data of requested shared files every N days (0 = off)**. The same setting
+is available under **Files → Uploads** in the WebUI, or through the amuleapi
+`files.shared_file_reverify_days` preference. The default is `0` (off) in all
+interfaces. The interval is stored as an unsigned 32-bit number, with a supported
+range of 0–3650 days. Invalid hand-edited values default to off.
+For offline configuration, it is stored as `SharedFileReverifyDays` under
+`[eMule]` in `amule.conf`.
+
+A valid block request for a completed file triggers a background Verify Local
+Data check when its last completed check is at least N days old, or it has never
+been checked. Files nobody requests and incomplete downloads are not checked.
+At most one automatic check is queued or running. Queued checks have low
+priority, so hashing newly shared files takes precedence. Hashing cannot preempt
+a check already running and may wait for one full check to finish. Requests
+arriving while verification is busy can trigger their check on a later request.
+
+Uploads continue while a check runs or if it cannot run. The existing verifier
+checks MD4 part hashes and, when available, AICH block hashes. Its result and date
+are saved in `known.met`; parts found corrupt are withheld from peers, including
+after restart. Healthy parts remain available. Original hashes and file contents
+are preserved; verification does not repair files. Already queued network
+packets cannot be recalled. Successful automatic checks update file details
+without printing a success message; failures are logged for both automatic and
+manual checks. Manual checks also log successful results.
+
+To avoid repeated disk reads and log messages on every request, an automatic
+attempt is retried no sooner than N days later during the same session, even
+if it could not finish. Restarting permits another attempt when no recent
+completed result exists. Manual Verify Local Data remains available at any time
+and replaces an automatic check of the same file at high priority, with manual
+result reporting. A running automatic check stops between parts and restarts as
+a manual check. Repeating a manual request keeps the existing manual check and
+its progress.
+
+
 ## Common file types
 
 | Group     | Extensions |
@@ -142,6 +225,132 @@ aMule's search also supports filtering by these categories — click the
 type dropdown in the search panel.
 
 
+## Passing event values to commands
+
+Event command templates are split into arguments before `%FILE`, `%NAME`,
+`%HASH`, `%SIZE`, `%DLACTIVETIME`, `%SENDER`, or `%PARTITION` is substituted.
+Each value stays inside its original argument, including spaces and shell
+punctuation. Quote fixed paths in the template using the native command syntax;
+placeholders do not need extra quoting to keep substituted spaces intact.
+Existing commands that relied on a placeholder expanding into multiple arguments
+must be rewritten with those arguments explicitly in the template.
+
+For example, pass several values as separate arguments to a script, or combine
+several placeholders inside one quoted argument:
+
+```sh
+/home/me/bin/on-complete.sh %FILE %HASH %SIZE
+notify-send "aMule" "Finished %NAME (%SIZE bytes)"
+```
+
+aMule rejects placeholders in the executable name and embedded NUL characters.
+Keep the executable and option names fixed. If the receiving program supports
+`--` to end option parsing, use it before untrusted values so a value starting
+with `-` cannot become an option.
+
+aMule rejects substitution into recognized interpreter code or script filenames.
+For POSIX shells, the supported inline form is exactly `sh -c` (or another
+recognized POSIX shell with `-c`) followed by fixed code. Put values in positional
+arguments after that code. Other recognized interpreters should run a fixed script
+file followed by data arguments; interpreter options combined with placeholders
+are rejected. For example:
+
+```sh
+sh -c 'mv -- "$1" "/archive/$2-$3"' _ %FILE %HASH %NAME
+```
+
+Here `_` supplies the shell's `$0`, and `%FILE`, `%HASH`, and `%NAME` become `$1`,
+`$2`, and `$3`. Always quote positional arguments in the script.
+
+On Windows, native programs receive literal arguments using Windows C runtime
+escaping. Characters such as `%`, `!`, and quotes remain data for these programs;
+filenames such as `100% Hits.mp3` and `Help!.avi` work for event commands and previews.
+
+For `cmd.exe` and `.bat`/`.cmd` targets, aMule rejects substituted values containing
+`"`, `%`, `!`, CR, or LF. Those characters can change quoting, expand environment
+variables, or introduce another command. Other punctuation, including `&`, `|`,
+`<`, `>`, and `^`, stays inside quoted data arguments. The filter also checks
+literal prefixes and suffixes surrounding placeholders.
+
+aMule explicitly invokes the OS command processor for batch files and adds an
+outer quote pair with `/d /s` so `cmd` removes only that pair, preserving each
+argument's quotes. Backslashes are kept literal for batch files and builtins;
+native children retain CRT quoting.
+
+Use a fixed command token with separate values, for example `cmd /d /c echo %SENDER`.
+External targets after `cmd /c` or `/k` must include `.exe`, `.com`, `.bat`, or
+`.cmd`; extensionless names are refused when inserting data because `PATHEXT`
+can select a batch file with different argument quoting. Quote fixed paths
+containing spaces, for example:
+
+```bat
+cmd /d /c "C:\Program Files\hooks\on-chat.cmd" %SENDER
+```
+
+Do not put a placeholder inside a combined command string such as
+`cmd /c "echo %SENDER"`; it is code, and aMule refuses it. Compound command
+strings, user-specified `/s`, dispatch builtins (`call`, `start`, `for`, `if`),
+and nested interpreters with event data are unsupported; put that logic in a
+fixed batch file instead.
+PowerShell and the other prohibited launchers still refuse substituted values.
+Existing Windows short-path aliases are expanded before interpreter checks.
+
+Batch authors must quote positional values when using them, just as POSIX scripts
+quote `"$1"`. For example, a template `C:\scripts\on-complete.cmd %FILE %HASH %SIZE`
+passes three arguments to a batch file that can use:
+
+```bat
+@echo off
+native-tool.exe "%~1" "%~2" "%~3"
+```
+
+Do not re-evaluate event values using `call`, another `cmd /c`, or an interpreter.
+[`cmd.exe`](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd)
+expands `%VAR%` and delayed `!VAR!` references, which is why those values are refused.
+
+Fixed event templates with no substituted values run unchanged on Windows,
+including redirection and compound commands. Media previews always insert a
+filename and therefore use the argument validation and quoting described above.
+
+Validation refusals log that the command was not run and give the reason;
+a missing executable or another spawn failure retains the launch-failure message.
+
+These checks recognize common interpreters and wrappers; they cannot establish
+how an arbitrary executable, renamed interpreter, or custom script uses its
+arguments. Use programs and fixed scripts that treat event values as data.
+Never evaluate those values as code inside the receiving program.
+
+### Configuring event commands
+
+In the monolithic aMule application, Preferences → Events configures Core and
+GUI commands. With a remote `amulegui`, Core command controls are disabled:
+Core commands must be configured in the daemon's `amule.conf`. Restart `amuled`
+after editing its event command settings. Remote GUI preferences are not sent
+to the daemon.
+
+The "New chat session" event is raised locally by `amulegui`, so its GUI command
+and `%SENDER` variable remain available with a remote core. "Download completed"
+also runs its GUI command locally when `amulegui` observes a known download change
+to complete. Downloads already complete when first seen, including the initial
+sync and the first sync after a reconnect, do not trigger commands. Each GUI sees
+its own transitions; a completion cleared by another client before the next poll
+can be missed.
+
+Remote completion commands support `%NAME`, `%HASH`, `%SIZE`, and `%DLACTIVETIME`.
+`%FILE` expands to an empty string in remote GUI mode: EC does not supply a reliable
+full path for the local download proxy, and the file lives on the daemon's host.
+For example, a local desktop notification can use:
+
+```sh
+notify-send "aMule" "Finished %NAME (%SIZE bytes)"
+```
+
+"Error on completion" and "Out of space" remain daemon-only with a remote core,
+and their GUI controls are disabled. EC's error status also covers failures
+unrelated to completion, so it cannot reliably identify the completion error
+event; daemon free-space checks are not visible to the GUI.
+
+
 ## Troubleshooting
 
 * **"LowID"** — your ports aren't reachable. See the
@@ -151,16 +360,16 @@ type dropdown in the search panel.
   INSTALL.md](INSTALL.md#linux-only-icon-cache-step).
 * **AppImage doesn't appear in the application menu** — on first
   launch the AppImage will prompt to integrate itself; if you declined
-  ("Don't ask again"), the wiki documents the manual install of the
-  `.desktop` file.
+  ("Don't ask again"), the documentation describes the manual install of
+  the `.desktop` file.
 * **Tray icon invisible on GNOME** — you need an SNI host. On vanilla
   GNOME install
   [`gnome-shell-extension-appindicator`](https://extensions.gnome.org/extension/615/appindicator-support/);
   Ubuntu enables this by default.
 
-For anything else, the wiki and forum are the best places to look:
+For anything else, the documentation and forum are the best places to look:
 
-* Wiki: <https://github.com/amule-org/amule/wiki>
+* Documentation: <https://amule-org.github.io/docs>
 * Forum: <https://github.com/amule-org/amule/discussions>
 * GitHub Issues: <https://github.com/amule-org/amule/issues>
 
@@ -172,3 +381,34 @@ developers have no control over what other peers transfer through this
 medium and cannot be held liable for non-personal copyright
 infringement or other illegal activity by third parties. Share
 responsibly.
+
+### Server-list sources
+
+`addresses.dat` in the aMule configuration directory is the single list of
+HTTP or HTTPS `server.met` source URLs, one per line. Blank lines, comments
+beginning with `#`, unsupported URLs and duplicates are skipped. A fresh install
+starts with `https://upd.emule-security.org/server.met`, the existing default;
+no additional source ships without project agreement. An existing empty file
+stays empty unless a valid legacy `Ed2kServersUrl` needs migrating. A legacy source
+missing from the list is inserted at the top (including the old default); a customised
+source already in the list moves to the top once. The legacy configuration key
+is then removed.
+
+Startup auto-update, first-run bootstrap, an empty daemon server list, and manual
+updates all download and merge every configured source in order. Failures advance
+to the next entry. Each download must validate in full before any of its records are imported; malformed or truncated files never
+replace the existing server list. Local damaged startup files can still be
+salvaged. Cancellation stops the sequence. Only one sequence runs at a time;
+edits during a download affect the next update, preserving the active snapshot.
+
+The Networks tab and Servers preferences share the same list editor. amulegui
+edits the daemon's list through EC, without touching a local `addresses.dat`.
+amuleapi exposes `servers.update_urls` as an array and retains
+`servers.update_url` as a compatibility alias for its first entry. Updating the
+alias replaces the first entry while preserving the remaining sources. If both
+fields are supplied, the array takes precedence. The Web UI provides a multiline
+list editor, an update button and a one-off URL download.
+
+`POST /api/v1/servers_update` without `url`
+updates the configured list. An explicit URL, a Networks one-off download, or
+an `ed2k://|serverlist|URL|/` link fetches just that URL once and saves nothing.

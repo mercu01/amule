@@ -1,0 +1,1478 @@
+# SOME DESCRIPTIVE TITLE
+# Copyright (C) YEAR Free Software Foundation, Inc.
+# This file is distributed under the same license as the PACKAGE package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: PACKAGE VERSION\n"
+"POT-Creation-Date: 2026-10-18 15:44+0200\n"
+"PO-Revision-Date: 2026-10-08 11:09+0000\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: none\n"
+"Language: nl\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+
+#. type: TH
+#: amule.1.in
+#, no-wrap
+msgid "AMULE"
+msgstr "AMULE"
+
+#. type: TH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "@MAN_DATE@"
+msgstr "@MAN_DATE@"
+
+#. type: TH
+#: amule.1.in
+#, no-wrap
+msgid "aMule v@PACKAGE_VERSION@"
+msgstr "aMule v@PACKAGE_VERSION@"
+
+#. type: TH
+#: amule.1.in
+#, no-wrap
+msgid "aMule"
+msgstr "aMule"
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "NAME"
+msgstr "NAAM"
+
+#. type: Plain text
+#: amule.1.in
+msgid "amule - the all-platform eMule p2p client"
+msgstr "amule - de p2p client van eMule voor alle platformen"
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "SYNOPSIS"
+msgstr "SYNOPSIS"
+
+#. type: Plain text
+#: amule.1.in amulegui.1.in
+msgid "[B<-c> I<E<lt>pathE<gt>>] [B<-geometry> I<E<lt>geomE<gt>>]"
+msgstr "[B<-c> I<E<lt>padE<gt>>] [B<-geometry> I<E<lt>geomE<gt>>]"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in
+msgid "[B<-w> I<E<lt>pathE<gt>>]"
+msgstr "[B<-w> I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "[B<-t> I<E<lt>numE<gt>>] [I<eD2k-link>|I<collection-file>]"
+msgstr "[B<-t> I<E<lt>numE<gt>>] [I<eD2k-koppeling>|I<collectie-bestand>]"
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "DESCRIPTION"
+msgstr "BESCHRIJVING"
+
+#. type: TP
+#: amule.1.in amuled.1.in amulegui.1.in ed2k.1.in
+#: ../../src/utils/cas/docs/cas.1.in
+#, no-wrap
+msgid "B<[ -c> I<E<lt>pathE<gt>>, B<--config-dir>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ -c> I<E<lt>padE<gt>>, B<--config-dir>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in ed2k.1.in
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "Read config from I<E<lt>pathE<gt>> instead of home"
+msgstr "Lees configuratiebestand vanuit I<E<lt>padE<gt>> in plaats van de thuislocatie"
+
+#. type: TP
+#: amule.1.in amuled.1.in amulegui.1.in
+#, no-wrap
+msgid "B<[ --log-file>=I<E<lt>fileE<gt>> B<]>"
+msgstr "B<[ --log-bestand>=I<E<lt>bestandE<gt>> B<]>"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in
+msgid "Write logs to the specified filename instead of the default log file.  Overrides the B<LogFilePath> setting under B<[eMule]> in I<amule.conf> for this run only.  Relative paths are resolved against the configuration directory.  The parent directory must already exist and be writable; it is not created automatically.  An empty or absent configuration setting uses I<logfile> in the configuration directory.  On startup, the previous log is backed up to the same path with I<.bak> appended.  If the backup cannot be created, a warning is logged and the current session is appended to the existing log.  Configuration changes take effect after restart."
+msgstr "Schrijf logbestanden naar de gespecificeerde bestandsnaam in plaats van naar het standaard logbestand.  Overschrijft de B<LogBestandPad> instelling onder B<[eMule]> in I<amule.conf> voor alleen deze keer uitvoeren.  Relatieve paden worden opgelost in relatie tot de configuratiemap.  De oudermap moet al bestaan en schrijfbaar zijn; het wordt niet automatisch aangemaakt.  Een lege of afwezige configuratie-instelling gebruikt I<logbestand> in de configuratiemap.  Bij het opstarten wordt het vorige logbestand geback-upt op hetzelfde pad en wordt I<.bak> toegevoegd.  Als de back-up niet aangemaakt kan worden wordt een waarschuwing getoond en wordt de huidige sessie toegevoegd aan het bestaande logbestand.  Configuratieveranderingen treden in werking na opnieuw opstarten."
+
+#. type: TP
+#: amule.1.in amulegui.1.in
+#, no-wrap
+msgid "B<[ -geometry >I<E<lt>geomE<gt>> B<]>"
+msgstr "B<[ -geometry>I<E<lt>geomE<gt>> B<]>"
+
+#. type: Plain text
+#: amule.1.in amulegui.1.in
+msgid "Sets the geometry of the app. I<E<lt>geomE<gt>> uses the same format as standard X11 apps:\t[B<=>][I<E<lt>widthE<gt>>{B<xX>}I<E<lt>heightE<gt>>][{B<+->}I<E<lt>xoffsetE<gt>>{B<+->}I<E<lt>yoffsetE<gt>>]"
+msgstr "Stelt de geometrie van de app in. I<E<lt>geomE<gt>> gebruikt hetzelfde format als standaard X11 apps:\t[B<=>][I<E<lt>breedteE<gt>>{B<xX>}I<E<lt>hoogteE<gt>>][{B<+->}I<E<lt>xoffsetE<gt>>{B<+->}I<E<lt>yoffsetE<gt>>]"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Prints log messages to stdout."
+msgstr "Print logberichten naar stdout."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Resets config to default values."
+msgstr "Herstelt configuratiebestand naar standaardwaarden."
+
+#. type: Plain text
+#: amule.1.in
+msgid "Enable or disable starting aMule on user login, then exit.  The OS-specific store is selected automatically: Windows registry Run key, macOS LaunchAgent, Linux XDG I<.desktop> autostart entry."
+msgstr "Schakel het starten van aMule bij het aanmelden van de gebruiker in of uit, sluit dan af.  De OS-specifieke opslagruimte wordt automatisch geselecteerd: Windows registry Run sleutel, macOS LaunchAgent, Linux XDG I<.desktop> autostart item."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Enable or disable aMule as the current user's default handler for ed2k:// and magnet: links, then exit.  I<E<lt>valueE<gt>> is B<on> or B<off> for both kinds of link, or B<ed2k:on>, B<ed2k:off>, B<magnet:on> or B<magnet:off> for one of them.  The OS-specific store is selected automatically: Windows registry, macOS LaunchServices, Linux XDG I<mimeapps.list>."
+msgstr "Schakel aMule in of uit als de standaard afhandelaar van ed2:// en magnet:-koppelingen voor de huidige gebruiker, sluit dan af.  I<E<lt>waardeE<gt>> is B<aan> of B<uit> voor beide soorten koppelingen, of B<ed2k:aan>, B<ed2k:uit>, B<magnet:on> of B<magnet:uit> voor een enkele soort.  De OS-specifieke opslagruimte wordt automatisch geselecteerd: Windows registry, macOS LaunchService, Linux XDG I<mimeapps.list>."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Enable or disable aMule as the current user's handler for I<.emulecollection> files, then exit.  The OS-specific store is selected automatically: Windows registry, macOS LaunchServices, Linux XDG I<mimeapps.list>."
+msgstr "Schakel aMule in of uit als de standaard afhandelaar van I<.emulecollection>-bestanden, sluit dan af.  De OS-specifieke opslagruimte wordt automatisch geselecteerd: Windows registry, macOS LaunchServices, Linux XDG I<mimeapps.list>."
+
+#. type: TP
+#: amule.1.in amuled.1.in
+#, no-wrap
+msgid "B<[ -w> I<E<lt>pathE<gt>>, B<--use-amuleweb>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ -w> I<E<lt>padE<gt>>, B<--use-amuleweb>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in
+msgid "Specify location of amuleweb binary to I<E<lt>pathE<gt>>."
+msgstr "Specificeer locatie van het amuleweb binaire bestand naar I<E<lt>padE<gt>>."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Don't catch fatal exceptions and don't block exit on assertions.  Useful for headless / supervised setups (systemd, watchdog scripts)  where the otherwise-modal assertion dialog prevents auto-restart."
+msgstr "Vang fatale uitzonderingen niet op en blokkeer afsluiten bij constatering niet.  Handig voor headless / begeleide configuraties (systemd, watchdog scripts)  waar het anders-modale constateringsdialoogvenster automatisch opnieuw opstarten voorkomt."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Does not disable stdin."
+msgstr "Schakelt stdin niet uit."
+
+#. type: TP
+#: amule.1.in amulegui.1.in
+#, no-wrap
+msgid "B<[ -t>, B<--category>=I<E<lt>numE<gt>> B<]>"
+msgstr "B<[ -t>, B<--category>=I<E<lt>numE<gt>> B<]>"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Set category for passed eD2k links to I<E<lt>numE<gt>>"
+msgstr "Stelt categorie voor geslaagde eD2k koppelingen in als I<E<lt>numE<gt>>"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+msgid "Displays the current version number."
+msgstr "Toont het huidige versienummer."
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "Prints a short usage description."
+msgstr "Print een korte gebruiksbeschrijving."
+
+#. type: TP
+#: amule.1.in amuled.1.in amulegui.1.in
+#, no-wrap
+msgid "B<[ eD2k-link | collection-file ]>"
+msgstr "B<[ eD2k-koppeling | collectie-bestand ]>"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in
+msgid "Adds an eD2k-link, or every link in an eMule collection file, to the core."
+msgstr "Voegt een eD2k-koppeling, of elke koppeling in een eMule collectiebestand, toe aan de kern."
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in ed2k.1.in
+msgid "The eD2k link to be added can be:"
+msgstr "De eD2k-koppeling die toegevoegd gaat worden kan zijn:"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in ed2k.1.in
+msgid "a file link (ed2k://|file|...), it will be added to the download queue;"
+msgstr "een bestandskoppeling (ed2k://|file|...), het zal worden toegevoegd aan de downloadwachtrij;"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in ed2k.1.in
+msgid "a server link (ed2k://|server|...), it will be added to the server list;"
+msgstr "een serverkoppeling (ed2k://|server|...), het zal worden toegevoegd aan de serverlijst;"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in ed2k.1.in
+msgid "a serverlist link, in which case all servers in the list will be added to the server list;"
+msgstr "een serverlijst-koppeling, in welk geval alle servers in de lijst zullen worden toegevoegd aan de serverlijst;"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "a magnet link."
+msgstr "een magnet-koppeling."
+
+#. type: Plain text
+#: amule.1.in amuled.1.in amulegui.1.in
+msgid "Alternatively the argument can be the path to an .emulecollection file, or a file:// URL naming one, in which case every link it contains is added to the download queue.  This is what lets a file manager open a collection with aMule."
+msgstr "Alternatief kan het argument het pad naar een .emulecollection bestand zijn, of een bestand met een:// URL naam, in welk geval elke koppeling die erin staat wordt toegevoegd aan de downloadwachtrij.  Dit is wat bestandsbeheer een collectie met aMule laat openen."
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amulegui.1.in amuleweb.1.in
+#, no-wrap
+msgid "NOTES"
+msgstr "NOTITIES"
+
+#. type: SS
+#: amule.1.in amulecmd.1.in amulegui.1.in amuleweb.1.in
+#, no-wrap
+msgid "Paths"
+msgstr "Paden"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amulegui.1.in amuleweb.1.in
+msgid "For all options which take a I<E<lt>pathE<gt>> value, if the I<path> contains no directory part (i.e. just a plain filename), then it is considered to be under the aMule configuration directory, I<~/.aMule>."
+msgstr "Voor alle opties die een I<E<lt>padE<gt>> waarde aannemen, als het I<pad> geen map-deel bevat (b.v.b. een simpele bestandsnaam), dan wordt het aangenomen dat het onder de aMule-configuratiemap valt, I<~/.aMule>."
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/cas/docs/cas.1.in
+#, no-wrap
+msgid "FILES"
+msgstr "BESTANDEN"
+
+#. type: Plain text
+#: amule.1.in amuled.1.in
+msgid "~/.aMule/*"
+msgstr "~/.aMule/*"
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "REPORTING BUGS"
+msgstr "RAPPORTEER FOUTEN"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "Please report bugs either on our forum (I<https://github.com/amule-org/amule/discussions>), or in our bugtracker (I<https://github.com/amule-org/amule/issues>).  Please do not report bugs in e-mail, neither to our mailing list nor directly to any team member."
+msgstr "Rapporteer fouten op ons forum (I<https://github.com/amule-org/amule/discussions>), of in onze foutenvolger (I<https://github.com/amule-org/amule/issues>).  Rapporteer alstublieft geen fouten per e-mail, niet naar onze mailinglijst en niet naar een individueel teamlid."
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "COPYRIGHT"
+msgstr "COPYRIGHT"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "aMule and all of its related utilities are distributed under the GNU General Public License."
+msgstr "aMule en al de gerelateerde hulpprogramma's zijn verspreid onder de GNU Algemene Openbare Licentie."
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "SEE ALSO"
+msgstr "ZIE OOK"
+
+#. type: SH
+#: amule.1.in amulecmd.1.in amuled.1.in amulegui.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "AUTHOR"
+msgstr "AUTEUR"
+
+#. type: Plain text
+#: amule.1.in amulecmd.1.in amuled.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "This manpage was written by Vollstrecker E<lt>amule@vollstreckernet.deE<gt>"
+msgstr "Deze pagina van de handleiding is geschreven door Vollstrecker E<lt>amule@vollstreckernet.deE<gt>"
+
+#. type: TH
+#: amulecmd.1.in
+#, no-wrap
+msgid "AMULECMD"
+msgstr "AMULECMD"
+
+#. type: TH
+#: amulecmd.1.in
+#, no-wrap
+msgid "aMuleCmd v@PACKAGE_VERSION@"
+msgstr "aMuleCmd v@PACKAGE_VERSION@"
+
+#. type: TH
+#: amulecmd.1.in amuleweb.1.in ed2k.1.in
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#: ../../src/utils/cas/docs/cas.1.in ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "aMule utilities"
+msgstr "aMule hulpprogramma's"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "amulecmd - Console-based program to control aMule"
+msgstr "amulecmd - Console-gebaseerd programma om aMule to besturen"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "[B<-h> I<E<lt>hostE<gt>>] [B<-p> I<E<lt>portE<gt>>] [B<-P> I<E<lt>passwordE<gt>>] [B<-f> I<E<lt>pathE<gt>>]"
+msgstr "[B<-h> I<E<lt>hostE<gt>>] [B<-p> I<E<lt>poortE<gt>>] [B<-P> I<E<lt>wachtwoordE<gt>>] [B<-f> I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "[B<-l> I<E<lt>langE<gt>>] {B< >[B<-w>]B< >|B< >[B<-c> I<E<lt>commandE<gt>>]B< >}"
+msgstr "[B<-l> I<E<lt>taalE<gt>>] {B< >[B<-w>]B< >|B< >[B<-c> I<E<lt>commandoE<gt>>]B< >}"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "[B<--create-config-from>=I<E<lt>pathE<gt>>]"
+msgstr "[B<--create-config-from>=I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "B<amulecmd> is a console-based client to control aMule."
+msgstr "B<amulecmd> is een console-gebaseerde client om aMule te besturen."
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ -h> I<E<lt>hostE<gt>>, B<--host>=I<E<lt>hostE<gt>> B<]>"
+msgstr "B<[ -h> I<E<lt>hostE<gt>>, B<--host>=I<E<lt>hostE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Host where aMule is running (default: I<127.0.0.1>).  I<E<lt>hostE<gt>> might be an IP address or a DNS name"
+msgstr "Host waarop aMule op uitgevoerd wordt (standaard: I<127.0.0.1>).  I<E<lt>hostE<gt>> kan een IP-adres of een DNS-naam zijn"
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ -p> I<E<lt>portE<gt>>, B<--port>=I<E<lt>portE<gt>> B<]>"
+msgstr "B<[ -p> I<E<lt>poortE<gt>>, B<--port>=I<E<lt>poortE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "aMule's port for External Connections, as set in Preferences-E<gt>Remote Controls (default: I<4712>)"
+msgstr "De poort die aMule gebruikt voor Externe Verbindingen, zoals ingesteld in Voorkeuren-E<gt>Externe Controle (standaard: I<4712>)"
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ -P> I<E<lt>passwordE<gt>>, B<--password>=I<E<lt>passwordE<gt>> B<]>"
+msgstr "B<[ -P> I<E<lt>wachtwoordE<gt>>, B<--password>=I<E<lt>wachtwoordE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "External Connections password."
+msgstr "Wachtwoord voor Externe Verbindingen."
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ -f> I<E<lt>pathE<gt>>, B<--config-file>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ -f> I<E<lt>padE<gt>>, B<--config-file>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Use the given configuration file.  Default configuration file is I<~/.aMule/remote.conf>"
+msgstr "Gebruikt het aangegeven configuratiebestand.  Standaard configuratiebestand is I<~/.aMule/remote.conf>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Do not print any output to stdout."
+msgstr "Print geen uitvoer naar stdout."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Be verbose - show also debug messages."
+msgstr "Wees uitgebreid - toon ook foutopsporingsberichten."
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ -l> I<E<lt>langE<gt>>, B<--locale>=I<E<lt>langE<gt>> B<]>"
+msgstr "B<[ -l> I<E<lt>taalE<gt>>, B<--locale>=I<E<lt>taalE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Sets program locale (language).  See the B<NOTES> section for the description of the I<E<lt>langE<gt>> parameter."
+msgstr "Stelt programmaregio (taal) in.  Zie het deel B<NOTITIES> voor de beschrijving van de I<E<lt>taalE<gt>> parameter."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Write command line options to config file and exit"
+msgstr "Schrijf commandregelopties naar configuratiebestand en sluit af"
+
+#. type: TP
+#: amulecmd.1.in
+#, no-wrap
+msgid "B<[ -c> I<E<lt>commandE<gt>>, B<--command>=I<E<lt>commandE<gt>> B<]>"
+msgstr "B<[ -c> I<E<lt>commandoE<gt>>, B<--command>=I<E<lt>commandoE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Execute I<E<lt>commandE<gt>> as if it was entered at amulecmd's prompt and exit."
+msgstr "Voer I<E<lt>commandoE<gt>> uit alsof het was ingetoetst in amulecmd's prompt en sluit af."
+
+#. type: TP
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "B<[ --create-config-from>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ --create-config-from>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Create config file based upon I<E<lt>pathE<gt>>, which must point to a valid aMule config file, and then exit."
+msgstr "Maak configuratiebestand op basis van I<E<lt>padE<gt>>, wat naar een geldig aMule configuratiebestand moet verwijzen, en sluit dan af."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Do not encrypt the External Connection link.  Encryption is negotiated automatically whenever the remote aMule supports it, and is on by default for every destination, local or remote.  Turning it off leaves everything after the login readable, and modifiable, by anyone able to observe the connection."
+msgstr "Versleutel de Externe Verbinding-koppeling niet.  Er wordt automatisch over versleuteling onderhandeld als aMule het ondersteunt en het staat standaard aan voor elke bestemming, lokaal of extern.  Het uitschakelen laat alles na de aanmeldgegevens leesbaar, en aanpasbaar, door iedereen die de verbinding kan zien."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Force ZLIB compression on the External Connection link regardless of the dialed-IP locality.  Useful when the server side is reachable over a VPN tunnel that resolves to a LAN IP and the heuristic would otherwise skip compression."
+msgstr "Forceer ZLIB-compressie naar de Externe Verbinding-koppeling onafhankelijk van de lokaliteit van het opgevraagde IP-adres.  Nuttig wanneer de server bereikbaar is via een VPN-tunnel die naar een LAN-IP-adres verwijst waarvan de heuristiek anders de compressie zou overslaan."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Separate the fields of the list commands with spaces, as earlier versions did, instead of tabs.  Client names and file names may contain spaces, so the default tab separator is what lets a script split a row back into its fields; use this only for scripts written against the older output."
+msgstr "Splits de velden van de lijst commando's met spaties in plaats van tabs, zoals eerdere versies dat deden.  Client-namen en bestandsnamen mogen spaties bevatten dus de standaard tab-separator is hetgeen wat een script een rij terug kan verdelen in velden; gebruik dit alleen voor scripts die geschreven zijn voor oudere uitvoer."
+
+#. type: SH
+#: amulecmd.1.in
+#, no-wrap
+msgid "COMMANDS"
+msgstr "COMMANDOS"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "All commands are case insensitive."
+msgstr "Alle commando's zijn hoofdletterongevoelig."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Adds an eD2k-link or a magnet-link to the core."
+msgstr "Voegt een eD2k-koppeling of een magnet-koppeling toe aan de kern."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "a serverlist link, in which case all servers in the list will be added to the server list."
+msgstr "een serverlijst-koppeling, in welk geval alle servers in de lijst zullen worden toegevoegd an de serverlijst."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "The magnet link must contain the eD2k hash and file length."
+msgstr "De magnet-koppeling moet de eD2k-hash en bestandslengte bevatten."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Cancels the download specified by I<E<lt>hashE<gt>> or I<E<lt>numberE<gt>>. To get the value use B<show>."
+msgstr "Annuleert de download gespecificeerd door I<E<lt>hashE<gt>> of I<E<lt>nummerE<gt>>. Om de waarde op te vragen gebruik B<show>."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Connect to the network."
+msgstr "Verbind met het netwerk."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "This will connect to all networks that are enabled in Preferences."
+msgstr "Dit zal met alle netwerken die zijn ingeschakeld in Voorkeuren verbinden."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "With the optional parameter you can specify which network to connect to. Giving a server address in the form of IP:Port (where IP is either a dotted decimal IPv4 address or a resolvable DNS name) aMule will connect to that server only."
+msgstr "Met deze optionele parameter kan u specificeren met welk netwerk u wilt verbinden. Door een serveradres te geven in de vorm van IP:Poort (waar IP ofwel een gestipt decimal IPv4-adres is of een verwijsbare DNS-naam) zal aMule alleen met die server verbinden."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Disconnect from all networks you are connected to, or just disconnect from the specified network."
+msgstr "Verbreek verbinding met alle netwerken waarmee u verbonden bent, of verbreek alleen de verbinding met het gespecificeerde netwerk."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Start downloading a file."
+msgstr "Start downloaden van een bestand."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Give the I<E<lt>numberE<gt>> of a file as listed by B<results>, optionally followed by a search I<E<lt>idE<gt>> (as printed by B<search>). Without an id, the number refers to the last B<results> output, or to the most recently started search if nothing was listed yet.  Example: 'download 12' downloads file 12 of the last results; 'download 12 3' downloads file 12 of search 3."
+msgstr "Geef het I<E<lt>nummerE<gt>> van een bestand zoals het op de B<resultaten>lijst staat, optioneel gevolgd door een zoek-I<E<lt>idE<gt>> (zoals geprint door B<zoekopdracht>). Zonder een id refereert het nummer naar de laatste B<resultaten>-uitvoer of naar de meest recent gestarte zoekopdracht als er nog niets op de lijst gezet is.  Voorbeeld: 'download 12' download bestand 12 van de laatste resultaten; 'download 12 3' download bestand 12 van zoekopdracht 3."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Disconnect from amule/amuled and quit amulecmd."
+msgstr "Verbreek de verbinding met amule/amuled en sluit amulecmd af."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Get and display a preference value."
+msgstr "Verkrijg en toon een voorkeurswaarde."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Available values for I<E<lt>whatE<gt>>:"
+msgstr "Beschikbare waardes voor I<E<lt>watE<gt>>:"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Get bandwidth limits."
+msgstr "Verkrijg bandbreedtegrenzen."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Get IPFilter preferences."
+msgstr "Verkrijg IPFilter-voorkeuren."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Prints a short usage description.  If called without parameter, it shows a list of available commands.  If called with I<E<lt>commandE<gt>>, it shows a short description of the given command."
+msgstr "Print een korte gebruiksbeschrijving.  Als aangeroepen zonder parameter, toont het een lijst van beschikbare commando's.  Als aangeroepen met I<E<lt>commandE<gt>>, toont het een korte beschrijving van het gegeven commando."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Pauses the download specified by I<E<lt>hashE<gt>> or I<E<lt>numberE<gt>>. To get the value use B<show>."
+msgstr "Pauseert de download gespecificeerd met I<E<lt>hashE<gt>> of I<E<lt>nummerE<gt>>. Om de waarde op te vragen gebruik B<show>."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Set priority of a download specified by I<E<lt>hashE<gt>> or I<E<lt>numberE<gt>>."
+msgstr "Stel prioriteit van een download gespecificeerd met I<E<lt>hashE<gt>> of I<E<lt>nummerE<gt>> in."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Available values for I<E<lt>priorityE<gt>>:"
+msgstr "Beschikbare waardes voor I<E<lt>prioriteitE<gt>>:"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Automatic priority."
+msgstr "Automatische prioriteit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "High priority."
+msgstr "Hoge prioriteit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Low priority."
+msgstr "Lage prioriteit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Normal priority."
+msgstr "Normale prioriteit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Shows the progress of an on-going search. Optionally takes a search I<E<lt>idE<gt>> (as printed by B<search>); with no id, shows the most recently started search."
+msgstr "Toont de vooruitgang van een lopende zoekopdracht. Neemt een optionele zoekopdracht I<E<lt>idE<gt>> (zoals geprint door B<search>); zonder id toont het de meest recent gestartte zoekopdracht."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "A synonym of the B<exit> command."
+msgstr "Een synonym van het B<exit> commando."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Reloads a given object."
+msgstr "Herlaad een gegeven object."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Reload shared files list."
+msgstr "Laad gedeelde bestandenlijst opnieuw."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Reload IP filter tables."
+msgstr "Laad IP-filtertabellen opnieuw."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Reset the log."
+msgstr "Stel het logbestand opnieuw in."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Shows you the results of a search. Optionally takes a search I<E<lt>idE<gt>> (as printed by B<search>); with no id, shows the most recently started search.  Several searches can be kept on the daemon at once and addressed by id."
+msgstr "Toont u de resultaten van een zoekopdracht. Neemt een optionele zoek I<E<lt>idE<gt>> (zoals geprint door B<search>); zonder id toont het de meest recent gestartte zoekopdracht.  Meerdere zoekopdrachten kunnen tegelijkertijd op de daemon gehouden en met id beschreven worden."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Resumes the download specified by I<E<lt>hashE<gt>> or I<E<lt>numberE<gt>>. To get the value use B<show>."
+msgstr "Hervat de download gespecificeerd met I<E<lt>hashE<gt>> of I<E<lt>nummerE<gt>>. Om de waarde op te vragen gebruik B<show>."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Makes a search for the given I<E<lt>keywordE<gt>>. A search type and a keyword to search is mandatory to do this.  Example: 'search kad amule' performs a kad search for 'amule'.  Prints a search id; pass it to B<results> or B<progress> to address this search. Several searches can run at once, each with its own id."
+msgstr "Voert een zoekopdracht uit voor het gegeven I<E<lt>sleutelwoordE<gt>>. Een zoektype en een sleutelwoord om naar te zoeken zijn vereist om dit te doen.  Voorbeeld: 'search kad amule' voert een kad-zoekopdracht uit voor 'amule'.  Print een zoek-id; geef het door aan B<resultaten> of B<vooruitgang> om de zoekopdracht aan te roepen. Meerdere zoekopdrachten kunnen tegelijkertijd uitgevoerd worden, elk met zijn eigen id."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Available search types:"
+msgstr "Beschikbare zoektypes:"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Searches eD2k and Kad together, using the available network if the other cannot start. Requires a daemon advertising All search support; older daemons return a clear error without starting a search. Example: 'search all amule'."
+msgstr "Doorzoek zowel eD2k en Kad door gebruik te maken van het beschikbare netwerk als de andere niet opstart. Vereist een daemon die adverteert met \"All search support\"; oudere daemons geven een lege foutmelding terug zonder een zoekopdracht te starten. Voorbeeld: 'search all amule'."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Performs a global search."
+msgstr "Voert een wereldwijde zoekopdracht uit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Performs a search on the Kademlia network."
+msgstr "Voert een zoekopdracht uit op het Kademlia-netwerk."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Performs a local search."
+msgstr "Voert een lokale zoekopdracht uit."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Optional filters can be placed before, after, or interleaved with the search keyword(s):"
+msgstr "Optionele filters voor de zoekopdracht kunnen worden ingesteld voor, na, of tussen de sleutelwoord(en):"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Restrict results to the given file type."
+msgstr "Beperkt resultaten tot het gegeven bestandstype."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Restrict results to a specific file extension (e.g.\\ I<iso>, I<mp3>)."
+msgstr "Beperkt resultaten tot een specifieke bestandsextensie (b.v.b.\\ I<iso>, I<mp3>)."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Minimum number of sources a result must report."
+msgstr "Minimum aantal bronnen die een resultaat moet rapporteren."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Smallest file size to return. Suffixes use binary multipliers (K = 1024, M = K\\(mu1024, G = M\\(mu1024); no suffix means bytes."
+msgstr "Kleinste bestandsmaat om terug te geven. Achtervoegsels gebruiken binaire factoren (K= 1024, M = K\\(mu1024, G = M\\(mu1024); geen achtervoegsels betekent bytes."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Largest file size to return. Same suffixes as B<--min-size>."
+msgstr "Grootste bestandsmaat om terug te geven. Zelfde achtervoegsels als B<--min-size>."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Example: 'search global linux iso --type Iso --min-size 100M' returns results for 'linux iso' of file-type Iso at least 100 MiB."
+msgstr "Voorbeeld: 'search global linux iso --type Iso --min-size 100M' geeft resultaten terug voor 'linux iso' van bestandstype Iso gelijk aan of groter dan 100 MiB."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Sets a given preferences value."
+msgstr "Stelt een gegeven voorkeurswaarde in."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Set bandwidth limits."
+msgstr "Stel bandbreedtegrenzen in."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Set IPFilter preferences."
+msgstr "Stel IPFilter voorkeuren in."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Shows upload/download queue, servers list or shared files list."
+msgstr "Toont upload-/downloadwachtrij, serverlijst of gedeelde bestandenlijst."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show download queue."
+msgstr "Toon download wachtrij."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show log."
+msgstr "Toon logboek."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show servers list."
+msgstr "Toon server-lijst."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show shared files list."
+msgstr "Toon gedeelde bestandenlijst."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show upload queue."
+msgstr "Toon upload-wachtrij."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Shutdown the remote running core (amule/amuled).  This will also shut down the text client, since it is unusable without a running core."
+msgstr "Schakel de uitvoerende externe kern uit (amule/amuled).  Dit zal ook de tekst-client uitschakelen omdat die onbruikbaar is zonder uitvoerende kern."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show statistics tree."
+msgstr "Toon statistiekboom."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "The optional I<E<lt>numberE<gt>> in the range of 0-255 can be passed as argument to this command, which tells how many entries of the client version subtree should be shown. Passing 0, or omitting it means 'unlimited'."
+msgstr "Het optionele I<E<lt>nummerE<gt>> binnen een bereik van 0-255 kan worden doorgegeven aan dit commando als argument wat vertelt hoe veel items van de clientversie-substructuur getoond moet enworden. 0 doorgeven, of het leeg laten, betekent 'ongelimiteerd'."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Example: 'statistics 5' will show only the top 5 versions for each client type."
+msgstr "Voorbeeld: 'statistics 5' toont alleen de top 5 versies voor elk client-type."
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Show connection status, current up/download speeds, etc."
+msgstr "Toon verbindingsstatus, huidige up-/downloadsnelheid, etc."
+
+#. type: SS
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "Languages"
+msgstr "Talen"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "The I<E<lt>langE<gt>> parameter for the B<-l> option has the following form: I<lang>[B<_>I<LANG>][B<.>I<encoding>][B<@>I<modifier>] where I<lang> is the primary language, I<LANG> is a sublanguage/territory, I<encoding> is the character set to use and I<modifier> allows the user to select a specific instance of localization data within a single category."
+msgstr "De I<E<lt>taalE<gt>> parameter voor de B<-l> optie heeft de volgende vorm: I<taal>[B<_>I<TAAL>][B<.>I<codering>][B<@>I<modificatie>] waar I<taal> de primaire taal is, I<TAAL> is een subtaal/gebied, I<codering> is de tekenset die gebruikt moet worden en I<modificatie> staat toe dat de gebruiker een specifieke instantie van localizatiegegevens binnen een enkele categorie selecteert."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "For example, the following strings are valid:"
+msgstr "Bijvoorbeeld, de volgende reeksen zijn geldig:"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "Though all the above strings are accepted as valid language definitions, I<encoding> and I<modifier> are yet unused."
+msgstr "Alhoewel al de reeksen hierboven als geldige taaldefinities geaccepteerd worden zijn I<codering> and I<modificatie> nog ongebruikt."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "In addition to the format above, you can also specify full language names in English - so B<-l german> is also valid and is equal to B<-l de_DE>."
+msgstr "Bovenop het format hierboven kunt u ook volledige taalnamen in het Engels specificeren - dus B<-l german> is ook geldig en gelijk aan B<-l de_DE>."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "When no locale is defined, either on command-line or in config file, system default language will be used."
+msgstr "Als geen regio is gedefiniëerd in de commandoregel of in het configuratiebestand, wordt de standaardtaal van het systeem gebruikt."
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "~/.aMule/remote.conf"
+msgstr "~/.aMule/remote.conf"
+
+#. type: SH
+#: amulecmd.1.in amuleweb.1.in
+#, no-wrap
+msgid "EXAMPLE"
+msgstr "VOORBEELD"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Typically amulecmd will be first run as:"
+msgstr "Over het algemeen wordt amulecmd voor het eerst uitgevoerd als:"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "B<amulecmd> B<-h> I<hostname> B<-p> I<ECport> B<-P> I<ECpassword> B<-w>"
+msgstr "B<amulecmd> B<-h> I<hostnaam> B<-p> I<EV-port> B<-P> I<EV-wachtwoord> B<-w>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "or"
+msgstr "of"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "B<amulecmd> B<--create-config-from>=I</home/username/.aMule/amule.conf>"
+msgstr "B<amulecmd> B<--create-config-from>=I</home/Gebruikersnaam/.aMule/amule.conf>"
+
+#. type: Plain text
+#: amulecmd.1.in amuleweb.1.in
+msgid "These will save settings to I<$HOME/.aMule/remote.conf>, and later you only need to type:"
+msgstr "Dit zal instellingen opslaan naar I<$HOME/.aMule/remote.conf> en later hoeft u alleen nog het volgende te typen:"
+
+#. type: Plain text
+#: amulecmd.1.in
+msgid "Of course, you don't have to follow this example."
+msgstr "Natuurlijk hoeft u dit voorbeeld niet te volgen."
+
+#. type: TH
+#: amuled.1.in
+#, no-wrap
+msgid "AMULED"
+msgstr "AMULED"
+
+#. type: TH
+#: amuled.1.in
+#, no-wrap
+msgid "aMule Daemon v@PACKAGE_VERSION@"
+msgstr "aMule Daemon v@PACKAGE_VERSION@"
+
+#. type: TH
+#: amuled.1.in
+#, no-wrap
+msgid "aMule Daemon"
+msgstr "aMule Daemon"
+
+#. type: Plain text
+#: amuled.1.in
+msgid "amuled - the all-platform eMule p2p client - daemonized version"
+msgstr "amuled - de eMule p2p client voor alle platformen - gedaemonizeerde versie"
+
+#. type: Plain text
+#: amuled.1.in ../../src/utils/cas/docs/cas.1.in
+msgid "[B<-c> I<E<lt>pathE<gt>>]"
+msgstr "[B<-c> I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amuled.1.in
+msgid "[B<-p> I<E<lt>pathE<gt>>]"
+msgstr "[B<-p> I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amuled.1.in
+msgid "Forks to background."
+msgstr "Schakelt over naar de achtergrond."
+
+#. type: TP
+#: amuled.1.in
+#, no-wrap
+msgid "B<[ -p> I<E<lt>pathE<gt>>, B<--pid-file>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ -p> I<E<lt>padE<gt>>, B<--pid-file>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amuled.1.in
+msgid "After fork, create a pid-file in the I<E<lt>pathE<gt>>.  I<E<lt>pathE<gt>> has to contain the filename."
+msgstr "Na overschakelen, maakt een pid-bestand in het I<E<lt>padE<gt>>.  I<E<lt>padE<gt>> moet de bestandsnaam bevatten."
+
+#. type: Plain text
+#: amuled.1.in
+msgid "Configure EC (External Connections)."
+msgstr "Stel EV in (Externe Verbindingen)."
+
+#. type: Plain text
+#: amuled.1.in
+msgid "Enable or disable starting amuled on user login, then exit.  The OS-specific store is selected automatically: Windows registry Run key, macOS LaunchAgent, Linux XDG I<.desktop> autostart entry."
+msgstr "Schakel het opstarten van amuled bij aanmelden in of uit, sluit dan af.  De OS-specifieke opslagruimte wordt automatisch geselecteerd: Windows registry Run-sleutel, macOS LaunchAgent, Linux XDG I<.desktop> autostart entry."
+
+#. type: TP
+#: amuled.1.in
+#, no-wrap
+msgid "B<[ -t> I<E<lt>numE<gt>>, B<--category>=I<E<lt>numE<gt>> B<]>"
+msgstr "B<[ -t> I<E<lt>numE<gt>>, B<--category>=I<E<lt>numE<gt>> B<]>"
+
+#. type: TP
+#: amuled.1.in
+#, fuzzy, no-wrap
+#| msgid "I<~/.aMule/remote.conf>"
+msgid "I<~/.aMule/allowed-remote-dirs.dat>"
+msgstr "I<~/.aMule/remote.conf>"
+
+#. type: Plain text
+#: amuled.1.in
+msgid "The folders a remote EC or amuleapi client may point the incoming, temporary, shared or category download folders at, one absolute path per line. Empty or absent (the default) means every such remote folder change is refused. On a daemon-only install, such as a container or the Android port with no monolithic aMule to edit the list in its GUI, create or edit this file and restart B<amuled> to allow remote folder changes; relative lines are ignored."
+msgstr ""
+
+#. type: SH
+#: amuled.1.in
+#, no-wrap
+msgid "MEDIA METADATA"
+msgstr ""
+
+#. type: Plain text
+#: amuled.1.in
+msgid "B<amuled> runs B<ffprobe> on each received file to extract the length, bitrate and codec tags it then publishes to the network. This is on by default (B<Enabled=1> under B<[MediaMetadata]> in I<amule.conf>); set B<Enabled=0> there and restart to turn it off. The B<ffprobe> binary is chosen by B<FFProbePath> in the same section and is local daemon configuration; it cannot be set over EC or amuleapi."
+msgstr ""
+
+#. type: TH
+#: amulegui.1.in
+#, no-wrap
+msgid "AMULEGUI"
+msgstr "AMULEGUI"
+
+#. type: TH
+#: amulegui.1.in
+#, no-wrap
+msgid "aMuleGUI v@PACKAGE_VERSION@"
+msgstr "aMuleGUI v@PACKAGE_VERSION@"
+
+#. type: TH
+#: amulegui.1.in
+#, no-wrap
+msgid "aMuleGUI"
+msgstr "aMuleGUI"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "amulegui - aMule control program with GUI"
+msgstr "amulegui - aMule-besturingsprogramma met GUI"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "B<amulegui> is a client program, and can be connected to amule or amuled via EC. You can manage your amule program with it. It provides almost the same functionalities as amule, even if the core works on another computer."
+msgstr "B<amulegui> is een client-programma en kan verbonden worden met amule of amuled via EV. U kunt uw amule programma ermee beheren. Het biedt bijna dezelfde functionaliteit als amule, zelfs als de kern op een andere computer werkt."
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Write logs to the specified filename instead of the default log file.  Overrides the B<LogFilePath> setting under B<[eMule]> in I<remote.conf> for this run only.  Relative paths are resolved against the configuration directory.  The parent directory must already exist and be writable; it is not created automatically.  An empty or absent configuration setting uses I<remotelogfile> in the configuration directory.  On startup, the previous log is backed up to the same path with I<.bak> appended.  If the backup cannot be created, a warning is logged and the current session is appended to the existing log.  Configuration changes take effect after restart."
+msgstr "Schrijf logbestanden naar de gespecificeerde bestandsnaam in plaats van naar het standaard logbestand.  Overschrijft de B<LogBestandPad> instelling onder B<[eMule]> in I<amule.conf> voor alleen deze keer uitvoeren.  Relatieve paden worden opgelost in relatie tot de configuratiemap.  De oudermap moet al bestaan en schrijfbaar zijn; het wordt niet automatisch aangemaakt.  Een lege of afwezige configuratie-instelling gebruikt I<remotelogfile> in de configuratiemap.  Bij het opstarten wordt het vorige logbestand geback-upt op hetzelfde pad en wordt I<.bak> toegevoegd.  Als de back-up niet aangemaakt kan worden wordt een waarschuwing getoond en wordt de huidige sessie toegevoegd aan het bestaande logbestand.  Configuratieveranderingen treden in werking na opnieuw opstarten."
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Skip connection dialog."
+msgstr "Verbindingsdialoogvenster overslaan."
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Enable or disable starting amulegui on user login, then exit.  The OS-specific store is selected automatically: Windows registry Run key, macOS LaunchAgent, Linux XDG I<.desktop> autostart entry."
+msgstr "Schakel het opstarten van amulegui bij aanmelden in of uit, sluit dan af.  De OS-specifieke opslagruimte wordt automatisch geselecteerd: Windows registry Run-sleutel, macOS LaunchAgent, Linux XDG I<.desktop> autostart entry."
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Sends an eD2k-link, or every link in an eMule collection file, to the connected core."
+msgstr "Stuurt een eD2k-koppeling, of elke koppeling in een eMule collectiebestand, naar de verbonden kern."
+
+#. type: TP
+#: amulegui.1.in
+#, no-wrap
+msgid "I<~/.aMule/remote.conf>"
+msgstr "I<~/.aMule/remote.conf>"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Settings, including the core to connect to."
+msgstr "Instellingen, inclusief de kern waarmee verbonden wordt."
+
+#. type: TP
+#: amulegui.1.in
+#, no-wrap
+msgid "I<~/.aMule/remotelogfile>"
+msgstr "I<~/.aMule/remotelogfile>"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "The log."
+msgstr "Het logboek."
+
+#. type: TP
+#: amulegui.1.in
+#, no-wrap
+msgid "I<~/.aMule/ED2KLinks>"
+msgstr "I<~/.aMule/ED2KLinks>"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "Links passed on the command line, waiting to be sent to the core."
+msgstr "Koppelingen doorgegeven aan de commandoregel, die afwachten om verstuurd te worden naar de kern."
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "This manpage was written by Julien Delange for Debian E<lt>julien AT gunnm DOT orgE<gt>"
+msgstr "Deze handleidingspagin is geschreven door Julien Delange voor Debian E<lt>julien AT gunnm DOT orgE<gt>"
+
+#. type: Plain text
+#: amulegui.1.in
+msgid "This manpage was rewritten by Vollstrecker E<lt>amule@vollstreckernet.deE<gt>"
+msgstr "Deze handleidingspagina is geschreven door Vollstrecker E<lt>amule@vollstreckernet.deE<gt>"
+
+#. type: TH
+#: amuleweb.1.in
+#, no-wrap
+msgid "AMULEWEB"
+msgstr "AMULEWEB"
+
+#. type: TH
+#: amuleweb.1.in
+#, no-wrap
+msgid "aMule webserver v@PACKAGE_VERSION@"
+msgstr "aMule webserver v@PACKAGE_VERSION@"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "amuleweb - aMule web server"
+msgstr "amuleweb - aMule web server"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "[B<-l> I<E<lt>langE<gt>>]"
+msgstr "[B<-l> I<E<lt>taalE<gt>>]"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "[B<-t> I<E<lt>nameE<gt>>] [B<-s> I<E<lt>portE<gt>>]"
+msgstr "[B<-t> I<E<lt>naamE<gt>>] [B<-s> I<E<lt>poortE<gt>>]"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "[B<-U> I<E<lt>portE<gt>>]"
+msgstr "[B<-U> I<E<lt>poortE<gt>>]"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "[B<-A> I<E<lt>passwordE<gt>>] [B<-G> I<E<lt>passwordE<gt>>]"
+msgstr "[B<-A> I<E<lt>wachtwoordE<gt>>] [B<-G> I<E<lt>wachtwoordE<gt>>]"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "[B<--amule-config-file>=I<E<lt>pathE<gt>>]"
+msgstr "[B<--amule-config-file>=I<E<lt>padE<gt>>]"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "B<DEPRECATED:> amuleweb is deprecated and may be removed in aMule 3.2 or later.  It is not being removed yet; consider migrating to amuleapi, the REST/SSE API."
+msgstr "B<VEROUDERD:> amuleweb is verouderd en kan verwijderd worden in aMule 3.2 of later.  Het wordt nog niet centraal verwijderd; overweeg te migreren naar amuleapi, de REST/SSE API."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "B<amuleweb> manages your access to amule through a web browser.  You can start amuleweb together with B<amule>(1), or separately, any time later.  Options can be specified via command-line or via config-file.  Command-line options take precedence over config-file options."
+msgstr "B<amuleweb> beheert uw toegang tot amule via een webbrowser.  U kan amuleweb samen met B<amule>(1) starten, of zelfstandig op elk later moment.  Opties kunnen via commandoregel of via configuratiebestand gespecificeerd worden. Opties uit de commandoregel krijgen voorrang op opties uit het configuratiebestand."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ -t> I<E<lt>nameE<gt>>, B<--template>=I<E<lt>nameE<gt>> B<]>"
+msgstr "B<[ -t> I<E<lt>naamE<gt>>, B<--template>=I<E<lt>naamE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Loads the template named I<E<lt>nameE<gt>>. See the B<SKIN SUPPORT> section for details."
+msgstr "Laad de template genaamd I<E<lt>nameE<gt>>. Zie de sectie B<SKIN ONDERSTEUNING> voor details."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ -s> I<E<lt>portE<gt>>, B<--server-port>=I<E<lt>portE<gt>> B<]>"
+msgstr "B<[ -s> I<E<lt>poortE<gt>>, B<--server-port>=I<E<lt>poortE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Webserver's HTTP port. This is the port you must point your browser to (default: I<4711>)."
+msgstr "HTTP-poort van de webserver. Dit is de poort waar uw browser naar moet verwijzen (standaard: I<4711>)."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Enable UPnP."
+msgstr "Schakel UPnP in."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ -U> I<E<lt>portE<gt>>, B<--upnp-port>=I<E<lt>portE<gt>> B<]>"
+msgstr "B<[ -U> I<E<lt>poortE<gt>>, B<--upnp-port>=I<E<lt>poortE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "UPnP port."
+msgstr "UPnP poort."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Enables using gzip compression in HTTP traffic to save bandwidth."
+msgstr "Schakelt gebruik van gzip compressie in HTTP-verkeer in om bandbreedte te besparen."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Disables using gzip compression (this is the default)."
+msgstr "Schakelt het gebruik van gzip compressie uit (dit is de standaard)."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ -A> I<E<lt>passwdE<gt>>, B<--admin-pass>=I<E<lt>passwdE<gt>> B<]>"
+msgstr "B<[ -A> I<E<lt>wachtwoordE<gt>>, B<--admin-pass>=I<E<lt>wachtwoordE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Full access password for webserver."
+msgstr "Webserverwachtwoord met volledige toegang."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ -G> I<E<lt>passwdE<gt>>, B<--guest-pass>=I<E<lt>passwdE<gt>> B<]>"
+msgstr "B<[ -G> I<E<lt>wachtwoordE<gt>>, B<--guest-pass>=I<E<lt>wachtwoordE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Guest password for webserver."
+msgstr "Gastenwachtwoord voor de webserver."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Allows guest access."
+msgstr "Staat gastentoegang toe."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Denies guest access (default)."
+msgstr "Weigert ganstentoegang (standaard)."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Load/save webserver settings from/to remote aMule.  This causes amuleweb to ignore command-line and config-file settings, and load them from aMule.  When saving preferences none will be written to the config file, but to aMule.  (Of course, this works only for those settings that can be set in aMule's Preferences-E<gt>Remote Controls.)"
+msgstr "Laad/sla webserverinstellingeop vanuit/naar een externe aMule.  Dit laat amuleweb commandoregel- en configuratiebestandinstellingen negeren en laad ze vanuit aMule.   Wanneer voorkeuren worden opgeslagen wordt er niets in het configuratiebestand opgeslagen maar in aMule.  (Natuurlijk werkt dit alleen voor instellingen die in aMule's Voorkeuren-E<gt>Externe Controle.)"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Disable PHP interpreter (deprecated)"
+msgstr "Schakel PHP-interpreter uit (verouderd)"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Recompiles PHP pages on each request."
+msgstr "Hercompileert PHP pagina's bij elke aanvraag."
+
+#. type: TP
+#: amuleweb.1.in
+#, no-wrap
+msgid "B<[ --amule-config-file>=I<E<lt>pathE<gt>> B<]>"
+msgstr "B<[ --amule-config-file>=I<E<lt>padE<gt>> B<]>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "aMule config file path.  B<DO NOT USE DIRECTLY!> aMule uses this option when starting amuleweb at aMule startup.  This option causes all other command-line and config-file settings to be ignored, preferences to be read from the given config file, and also implies the B<-q -L> options."
+msgstr "Pad voor aMule configuratiebestand.  B<GEBRUIK NIET DIRECT!> aMule gebruikt deze optie tijdens het starten van amuleweb bij aMule configuratie.  Deze optie zorgt ervoor dat alle andere commandoregel- en configuratiebestandinstellingen worden genegeerd, voorkeuren worden gelezen uit het gegeven configuratiebestand, en veronderstelt gebruik van de B<-q -L> opties."
+
+#. type: SH
+#: amuleweb.1.in
+#, no-wrap
+msgid "SKIN SUPPORT"
+msgstr "SKIN ONDERSTEUNING"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "B<amuleweb> is capable of displaying information in different skins.  These skins are called templates, and you can make amuleweb load a specific template via the B<-t> command line option.  Templates are searched in two places: first in I<~/.aMule/webserver/> and then in I</usr/share/amule/webserver/> if you installed with --prefix=/usr."
+msgstr "B<amuleweb> is in staat om informatie te tonen in verschillende skins.  Deze skins worden templates genoemd en u kan amuleweb een specifieke template laten laden via de B<-t> commandoregeloptie.  Templates worden gezocht op twee plekken: ten eerste in I<~/.aMule/webserver/> en daarna in I</usr/share/amule/webserver/> als u geïnstalleerd hebt met --prefix=/usr."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Each template must be in a subdirectory of the template name, and this directory must contain all files the template needs."
+msgstr "Elke template moet in een ondermap van de templatenaam staan en deze map moet alle bestanden bevatten die de template nodig heeft."
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "~/.aMule/webserver/"
+msgstr "~/.aMule/webserver/"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "I<$(pkgdatadir)>/webserver/"
+msgstr "I<$(pkgdatadir)>/webserver/"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Typically amuleweb will be first run as:"
+msgstr "Over het algemeen wordt amuleweb voor het eerst uitgevoerd als:"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "B<amuleweb> B<-h> I<hostname> B<-p> I<ECport> B<-P> I<ECpassword> B<-s> I<HTTPport> B<-A> I<AdminPassword> B<-w>"
+msgstr "B<amuleweb> B<-h> I<hostnaam> B<-p> I<EV-poort> B<-P> I<EV-wachtwoord> B<-s> I<HTTP-poort> B<-A> I<AdminWachtwoord> B<-w>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "B<amuleweb> B<--create-config-from>=I</home/username/.aMule/amule.conf>"
+msgstr "B<amuleweb> B<--create-config-from>=I</home/Gebruikersnaam/.aMule/amule.conf>"
+
+#. type: Plain text
+#: amuleweb.1.in
+msgid "Of course, you may specify any more or less options on the first example line, and you may also totally omit it."
+msgstr "Natuurlijk mag u meer of minder opties specificeren op de eerste voorbeeldregel, en u mag deze volledig weg laten."
+
+#. type: TH
+#: ed2k.1.in
+#, no-wrap
+msgid "ED2K"
+msgstr "ED2K"
+
+#. type: TH
+#: ed2k.1.in
+#, no-wrap
+msgid "aMule eD2k link parser v1.5.1"
+msgstr "aMule eD2k-koppeling parser v1.5.1"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "ed2k - aMule eD2k link parser"
+msgstr "ed2k - aMule eD2k-koppeling parser"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "[B<-c> I<E<lt>pathE<gt>>] [B<-t> I<E<lt>numE<gt>>]"
+msgstr "[B<-c> I<E<lt>padE<gt>>] [B<-t> I<E<lt>numE<gt>>]"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "I<E<lt>eD2k-linkE<gt>>"
+msgstr "I<E<lt>eD2k-koppelingE<gt>>"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "Sends the given I<E<lt>eD2k-linkE<gt>> to aMule, i.e. writes it to the file ~/.aMule/ED2KLinks, which will be checked by aMule every second for links."
+msgstr "Stuurt de gegeven I<E<lt>eD2k-koppelingE<gt>> naar aMule, d.w.z. schrijft het naar het bestand ~/.aMule/ED2KLinks, die elke seconde wordt gechecked voor koppelingen door aMule."
+
+#. type: TP
+#: ed2k.1.in
+#, no-wrap
+msgid "B<[ -t> I<E<lt>numE<gt>>, B<--category> I<E<lt>numE<gt>> B<]>"
+msgstr "B<[ -t> I<E<lt>numE<gt>>, B<--category> I<E<lt>numE<gt>> B<]>"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "Set category for passed eD2k links to I<E<lt>numE<gt>>.  Unlike B<--config-dir>, the parser reads the value as the next argument and does not accept B<--category>=I<E<lt>numE<gt>> syntax."
+msgstr "Stel categorie in voor overhandigde eD2k-koopelingen naar I<E<lt>numE<gt>>.  Anders dan B<--config-dir>, leest de parser deze waarde als het volgende argument en accepteert het geen B<--category>=I<E<lt>numE<gt>> syntax."
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "Loads all links found in the emulecollection given as I<E<lt>ed2k-linkE<gt>>"
+msgstr "Laadt alle koppelingen gevonden in de emulecollection gegeven als I<E<lt>ed2k-linkE<gt>>"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "Lists all links found in the emulecollection given as I<E<lt>ed2k-linkE<gt>>"
+msgstr "Maakt een lijst van alle koppelingen gevonden in de emulecollection gegeven als I<E<lt>ed2k-linkE<gt>>"
+
+#. type: TP
+#: ed2k.1.in
+#, no-wrap
+msgid "B<[ eD2k-link ]>"
+msgstr "B<[ eD2k-koppeling ]>"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "Adds an eD2k-link to the core."
+msgstr "Voegt een eD2k-link toe aan de kern."
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "a magnet link;"
+msgstr "een magnet-koppeling;"
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "an emulecollection file."
+msgstr "een emulecollection-bestand."
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "B<The order in which you give the parameters is important.> You can give more than one link, and every link can have it's own params.  For example B<ed2k E<lt>link1E<gt> -t2 E<lt>link2E<gt>> will download I<E<lt>link1E<gt>> in standard category and I<E<lt>link2E<gt>> in category 2."
+msgstr "B<De volgorde waarin u parameters geeft is belangrijk.> U kunt meer dan één koppeling geven en elke koppeling kan zijn eigen parameters bevatten.  Bijvoorbeeld B<ed2k E<lt>koppeling1E<gt> -t2 E<lt>koppeling2E<gt>> zal I<E<lt>koppeling1E<gt>> downloaden in de standaardcategorie en I<E<lt>koppeling2E<gt>> in categorie 2."
+
+#. type: Plain text
+#: ed2k.1.in
+msgid "~/.aMule/ED2KLinks"
+msgstr "~/.aMule/ED2KLinks"
+
+#. type: TH
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#, no-wrap
+msgid "ALC"
+msgstr "ALC"
+
+#. type: TH
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#, no-wrap
+msgid "aLinkCreator"
+msgstr "aLinkCreator"
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+msgid "aLinkCreator - the aMule eD2k link creator"
+msgstr "aLinkCreator - de eD2k-koppeling maker voor aMule"
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+msgid "B<alc> is a graphical utility to create an eD2k link to any file on your computer."
+msgstr "B<alc> is een grafisch hulpprogramma om eD2k-koppelingen te maken in elk bestand op uw computer."
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alc.1.in
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "This app doesn't take any arguments."
+msgstr "Deze app neemt geen argumenten aan."
+
+#. type: TH
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#, no-wrap
+msgid "ALCC"
+msgstr "ALCC"
+
+#. type: TH
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+#, no-wrap
+msgid "aMule eD2k links calculator"
+msgstr "aMule eD2k-koppelingsrekenmachine"
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+msgid "alcc - text based eD2k links calculator for aMule"
+msgstr "alcc - tekst-gebaseerde eD2k-koppelingsrekenmachine voor aMule"
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+msgid "I<E<lt>inputfiles_listE<gt>>"
+msgstr "I<E<lt>invoerbestanden_lijstE<gt>>"
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+msgid "Compute the eD2k links of all the input files given in the I<E<lt>inputfiles_listE<gt>> (There can be one or more files)."
+msgstr "Bereken de eD2k-koppelingen van alle invoerbestanden gegeven in de I<E<lt>invoerbestanden_lijstE<gt>> (Er kunnen één of meerdere bestanden zijn)."
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+msgid "Compute and add part hashes to the computed eD2k links."
+msgstr "Bereken en voeg part-hashes toe aan de berekende eD2k-koppelingen."
+
+#. type: Plain text
+#: ../../src/utils/aLinkCreator/docs/alcc.1.in
+msgid "Be verbose - show also calculation steps."
+msgstr "Wees uitgebreid - toon ook rekenstappen."
+
+#. type: TH
+#: ../../src/utils/cas/docs/cas.1.in
+#, no-wrap
+msgid "CAS"
+msgstr "CAS"
+
+#. type: TH
+#: ../../src/utils/cas/docs/cas.1.in
+#, no-wrap
+msgid "cas v0.8"
+msgstr "cas v0.8"
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "cas - c aMule statistics"
+msgstr "cas - c aMule statistiek"
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "B<cas> is a program for displaying the contents of your aMule online signature file to console (in a human readable form). For this to work, you must enable the \"Online Signature\" option in aMule's preferences."
+msgstr "B<cas> is een programma om de inhoud van uw aMule online handtekeningsbestand te tonen in een console (in een mens-leesbaar formaat). Om dit te laten wekren moet u de \"Online Handtekening\" optie inschakelen in de voorkeuren van aMule."
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "Writes the online signature picture.  The long form B<--picture> accepts an optional I<=E<lt>PATHE<gt>> to specify the output location; the short forms B<-o> / B<-P> do not (B<-P> requires an immediately following I<E<lt>PATHE<gt>> argument, and B<-o> is a no-argument switch).  Requires GD support compiled in (I<__GD__>); this option is silently ignored otherwise."
+msgstr "Schrijft het beeld van de online handtekening.  De langvormige B<--picture> accepteert een optionele I<=E<lt>PADE<gt>> om de uitvoerlocatie te specificeren; de kortevorm B<-o> /B<-P> doet dit niet (B<-P> vereist een onmiddelijk volgend I<=E<lt>PADE<gt>> argument, en B<-o> is een geen-argumenten schakelaar).  Vereist GD-ondersteuning gecompileerd in (I<__GD__>); deze optie wordt anders stil genegeerd."
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "HTML page with stats and picture.  The long form B<--html> accepts an optional I<=E<lt>PATHE<gt>> to specify the output location; the short forms B<-p> / B<-H> do not (B<-H> requires an immediately following I<E<lt>PATHE<gt>> argument, and B<-p> is a no-argument switch)."
+msgstr "HTML-pagina met statistiek en beeld.  De langvormige B<--html> accepteert een optionele I<=E<lt>PADE<gt>> om de uitvoerlocatie te specificeren; de kortevorm B<-o> /B<-P> doet dit niet (B<-P> vereist een onmiddelijk volgend I<=E<lt>PADE<gt>> argument, en B<-o> is een geen-argumenten schakelaar).  Vereist GD-ondersteuning gecompileerd in (I<__GD__>); deze optie wordt anders stil genegeerd."
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "Without any options, it prints online signature data to stdout."
+msgstr "Zonder enige opties print dit online handtekeningsgegevens naar stdout."
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "B<cas> was written by Pedro de Oliveira E<lt>falso@rdk.homeip.netE<gt>"
+msgstr "B<cas> is geschreven door Pedro de Oliveira E<lt>falso@rdk.homeip.netE<gt>"
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "~/.aMule/casrc"
+msgstr "~/.aMule/casrc"
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "aMule-online-sign.png (or .jpg, when B<-o> / B<--picture> is used and GD is available)"
+msgstr "aMule-online-sign.png (of .jpg, als B<-o> / B<--picture> is gebruikt en GD beschikbaar is)"
+
+#. type: Plain text
+#: ../../src/utils/cas/docs/cas.1.in
+msgid "aMule-online-sign.html (when B<-p> / B<--html> is used)"
+msgstr "aMule-online-sign.html (als B<-p> / B<--html> gebruikt is)"
+
+#. type: TH
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "WXCAS"
+msgstr "WXCAS"
+
+#. type: TH
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+#, no-wrap
+msgid "wxCas"
+msgstr "wxCas"
+
+#. type: Plain text
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "wxcas - wx c aMule statistics"
+msgstr "wxcas - wx c aMule statistiek"
+
+#. type: Plain text
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "B<wxcas> is a program for displaying the contents of your online signature file in a nice wx Window on your Desktop.  For this to work, you must enable the \"Online Signature\" option in aMule's preferences."
+msgstr "B<wxcas> is een programma om de inhoud van uw online handtekeningsbestand te tonen in een mooi wx-venster op uw Bureaublad.  Om dit te laten werken moet u de \"Online Handtekening\" optie inschakelen in de voorkeuren van aMule."
+
+#. type: Plain text
+#: ../../src/utils/wxCas/docs/wxcas.1.in
+msgid "Based on Pedro de Oliveira's B<cas>(1).  B<wxcas> was written by ThePolish E<lt>thepolish@vipmail.ruE<gt>"
+msgstr "Gebaseerd op Pedro de Oliveira's B<cas>(1).  B<wxcas> is geschreven door ThePolish E<lt>thepolish@vipmail.ruE<gt>"
+
+#, fuzzy
+#~| msgid "B<[ -geometry >I<E<lt>geomE<gt>> B<]>"
+#~ msgid "[B<-geometry> I<E<lt>geomE<gt>>]"
+#~ msgstr "B<[ -geometry>I<E<lt>geomE<gt>> B<]>"
+
+#~ msgid "The I<E<lt>numberE<gt>> of a file from the last search has to be given.  Example: 'download 12' will start to download the file with the number 12 of the previous search."
+#~ msgstr "Het I<E<lt>nummerE<gt>> van een bestand in de laatste zoekopdracht moet gegeven worden.  Voorbeeld: 'download 12' zal het bestand met nummer 12 uit de vorige zoekopdracht beginnen te downloaden."
+
+#~ msgid "[B<-t> I<E<lt>numE<gt>>]"
+#~ msgstr "[B<-t> I<E<lt>numE<gt>>]"

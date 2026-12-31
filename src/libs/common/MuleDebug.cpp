@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2005-2011 Mikkel Schubert ( xaignar@users.sourceforge.net )
-// Copyright (c) 2005-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,59 +23,126 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-#include <cstdlib>			// Needed for std::abort()
-#include <cstdio>			// Needed for popen/pclose/fgets in the addr2line fallback
-#include <cstring>			// Needed for strlen in the addr2line fallback
+#include <cstdlib> // Needed for std::abort()
+#include <cstdio>  // Needed for popen/pclose/fgets in the addr2line fallback
+#include <cstring> // Needed for strlen in the addr2line fallback
+#include <cerrno>  // Needed for EINTR in the SIGABRT handler's write loop
+#include <csignal> // Needed for sigaction/raise in the SIGABRT handler
+#include <cstdint> // uintptr_t for pointer subtraction in the bfd
+		   // section-bounds check -- `unsigned long` is
+		   // 4 bytes on LLP64 and would silently truncate.
 
-#include "config.h"			// Needed for HAVE_CXXABI and HAVE_EXECINFO
+#include "config.h" // Needed for HAVE_CXXABI and HAVE_EXECINFO
 
-#include "MuleDebug.h"			// Interface declaration
-#include "StringFunctions.h"		// Needed for unicode2char
-#include "Format.h"			// Needed for CFormat
+#include "MuleDebug.h" // Interface declaration
+#include <string>      // Needed for the terminate report buffer
+
+#include "StringFunctions.h" // Needed for unicode2char
+#include "Format.h"          // Needed for CFormat
+
+#ifndef __WINDOWS__
+#include <fcntl.h>    // Needed for FD_CLOEXEC on the reserved descriptor
+#include <pthread.h>  // Needed for the trap suppression's owning thread
+#include <poll.h>     // Needed for the writability waits in WriteAll and the handler
+#include <sys/stat.h> // Needed for fstat in SameFile
+#include <unistd.h>   // Needed for dup/dup2 in ReserveCrashFd and write in WriteAll
+#endif
 
 #ifdef HAVE_EXECINFO
-#	include <execinfo.h>
-#	include <wx/utils.h>		// Needed for wxArrayString
-#	ifndef HAVE_BFD
-#		include <wx/thread.h>	// Needed for wxThread
-#	endif
+#include <execinfo.h>
+#include <poll.h>     // Needed for the writability probe in the SIGABRT handler
+#include <pthread.h>  // Needed for pthread_sigmask in the handler's final raise
+#include <sys/stat.h> // Needed for fstat in the SIGABRT handler
+#include <unistd.h>   // Needed for write()/STDERR_FILENO in the SIGABRT handler
+#include <wx/utils.h> // Needed for wxArrayString
+#ifndef HAVE_BFD
+#include <wx/thread.h> // Needed for wxThread
+#endif
 #endif
 
 #ifdef HAVE_CXXABI
-#	ifdef HAVE_TYPEINFO
-#		include <typeinfo>	// Needed for some MacOSX versions with broken system headers
-#	endif
-#	include <cxxabi.h>
+#ifdef HAVE_TYPEINFO
+#include <typeinfo> // Needed for some MacOSX versions with broken system headers
+#endif
+#include <cxxabi.h>
 #endif
 
-
 #if wxUSE_STACKWALKER && defined(__WINDOWS__)
-	#include <wx/stackwalk.h> // Do_not_auto_remove
+#include <wx/stackwalk.h> // Do_not_auto_remove
 #elif defined(HAVE_BFD)
-	#include <ansidecl.h> // Do_not_auto_remove
-	#include <bfd.h> // Do_not_auto_remove
+#include <ansidecl.h> // Do_not_auto_remove
+#include <bfd.h>      // Do_not_auto_remove
 #endif
 
 #include <vector>
 #include <exception>
 
+// Defined below with the rest of the abort-redirect state.
+static int AbortConsoleFd(int fallback);
+#ifndef __WINDOWS__
+static int AbortRedirectFd();
+#endif
+#ifndef __WINDOWS__
+static void WriteAll(int fd, const char *data, size_t len);
+static bool SameFile(int a, int b);
+static bool FdCanTakeAWrite(int fd);
+#endif
 
-/**
- * This functions displays a verbose description of
- * any unhandled exceptions that occur and then
- * terminate the program by raising SIGABRT.
- */
+// One chunk of the terminate report, to every sink that wants it.
+static void EmitTerminateChunk(const std::string &chunk, FILE *output)
+{
+#ifdef __WINDOWS__
+	fputs(chunk.c_str(), output);
+	fflush(output);
+#else
+	const int redirect = AbortRedirectFd();
+	const int console = AbortConsoleFd(fileno(output));
+	// Compared against the descriptor this actually writes to, not fd 2: a registered console
+	// descriptor naming the same file as the log is a different number, and comparing the wrong
+	// pair would put the report in there twice. The signal handler compares the same way.
+	const bool haveDurable = redirect >= 0 && !SameFile(redirect, console);
+
+	// The probe picks the order. A console that polls ready will not block on a chunk this size,
+	// so taking it first costs nothing and guarantees something is emitted even if the durable
+	// sink then hangs -- a logfile on a hard-mounted NFS share blocks in write(2), and being a
+	// regular file it never returns EAGAIN, so neither the stall loop nor poll() can see it
+	// coming. poll() reports every regular file ready, so the durable sink cannot be probed at
+	// all; only the alarm bounds it.
+	const bool consoleFirst = FdCanTakeAWrite(console);
+	if (consoleFirst) {
+		WriteAll(console, chunk.data(), chunk.size());
+	}
+	if (haveDurable) {
+		WriteAll(redirect, chunk.data(), chunk.size());
+	}
+	// A console that failed the probe is skipped once a copy is out elsewhere. With no durable
+	// sink it is all there is, so it goes unprobed and the alarm bounds it.
+	if (!consoleFirst && !haveDurable) {
+		WriteAll(console, chunk.data(), chunk.size());
+	}
+#endif
+}
+
+// Prints a verbose description of any unhandled exception, then raises
+// SIGABRT.
 void OnUnhandledException()
 {
-	// Revert to the original exception handler, to avoid
-	// infinate recursion, in case something goes wrong in
-	// this function.
+	// Revert to the original handler so a fault in here cannot recurse.
+	std::set_terminate(std::abort);
+
+#ifndef __WINDOWS__
+	// Bounded like the SIGABRT handler. get_backtrace() popen()s addr2line on the non-BFD path,
+	// and the only sink may be a descriptor that never drains; a process that reports nothing
+	// and never exits is worse than one that dies.
+	signal(SIGALRM, SIG_DFL);
+	alarm(10);
+#endif
 
 #ifdef HAVE_CXXABI
 	std::type_info *t = __cxxabiv1::__cxa_current_exception_type();
-	FILE* output = stderr;
+	FILE *output = stderr;
 #else
-	FILE* output = stdout;
+	FILE *output = stdout;
 	bool t = true;
 #endif
 	if (t) {
@@ -87,33 +154,56 @@ void OnUnhandledException()
 
 		dem = __cxxabiv1::__cxa_demangle(name, 0, 0, &status);
 #else
-		const char* name = "Unknown";
+		const char *name = "Unknown";
 #endif
-		fprintf(output, "\nTerminated after throwing an instance of '%s'\n", (status ? name : dem));
+		// The type and what() go out before the backtrace is built, not with it.
+		// get_backtrace() symbolicates: it allocates throughout and on the non-BFD path
+		// popen()s addr2line. If that subprocess hangs or the step faults, this much is
+		// already reported, which is what master did by writing straight to unbuffered
+		// stderr. Each chunk goes to both sinks; writing only to `output` while the
+		// reserved descriptor was dup2()ed over fd 2 took the report off the console
+		// entirely for a terminal-launched amule.
+		std::string head("\nTerminated after throwing an instance of '");
+		head += (status ? name : dem);
+		head += "'\n";
 		free(dem);
 
 		try {
 			throw;
-		} catch (const std::exception& e) {
-			fprintf(output, "\twhat(): %s\n", e.what());
-		} catch (const CMuleException& e) {
-			fprintf(output, "\twhat(): %s\n", (const char*)unicode2char(e.what()));
-		} catch (const wxString& e) {
-			fprintf(output, "\twhat(): %s\n", (const char*)unicode2char(e));
+		} catch (const std::exception &e) {
+			head += "\twhat(): ";
+			head += e.what();
+			head += "\n";
+		} catch (const CMuleException &e) {
+			head += "\twhat(): ";
+			head += (const char *)unicode2char(e.what());
+			head += "\n";
+		} catch (const wxString &e) {
+			head += "\twhat(): ";
+			head += (const char *)unicode2char(e);
+			head += "\n";
 		} catch (...) {
 			// Unable to retrieve cause of exception
 		}
+		EmitTerminateChunk(head, output);
 
-		fprintf(output, "\tbacktrace:\n%s\n", (const char*)unicode2char(get_backtrace(1)));
+		std::string trace("\tbacktrace:\n");
+		trace += (const char *)unicode2char(get_backtrace(1));
+		trace += "\n";
+		EmitTerminateChunk(trace, output);
+
+		// Inside the branch on purpose. std::terminate() with no active exception prints
+		// nothing at all, and suppressing there would trade the handler's raw backtrace for
+		// silence. A joinable std::thread destroyed without join() reaches exactly that.
+		SuppressNextAbortBacktrace();
 	}
 	std::abort();
 }
 
-
 void InstallMuleExceptionHandler()
 {
+	std::set_terminate(OnUnhandledException);
 }
-
 
 // Make it 1 for getting the file path also
 #define TOO_VERBOSE_BACKTRACE 0
@@ -128,7 +218,7 @@ public:
 	MuleStackWalker() {};
 	~MuleStackWalker() {};
 
-	void OnStackFrame(const wxStackFrame& frame)
+	void OnStackFrame(const wxStackFrame &frame)
 	{
 		wxString btLine = CFormat("[%u] ") % frame.GetLevel();
 		wxString filename = frame.GetName();
@@ -136,11 +226,11 @@ public:
 		if (!filename.IsEmpty()) {
 			btLine += filename + " (" +
 #if TOO_VERBOSE_BACKTRACE
-			        frame.GetModule()
+				  frame.GetModule()
 #else
-				frame.GetModule().AfterLast('/')
+				  frame.GetModule().AfterLast('/')
 #endif
-			        + ")";
+				  + ")";
 		} else {
 			btLine += CFormat("%p") % frame.GetAddress();
 		}
@@ -148,11 +238,11 @@ public:
 		if (frame.HasSourceLocation()) {
 			btLine += " at " +
 #if TOO_VERBOSE_BACKTRACE
-			        frame.GetFileName()
+				  frame.GetFileName()
 #else
-				frame.GetFileName().AfterLast('/')
+				  frame.GetFileName().AfterLast('/')
 #endif
-			        + CFormat(":%u") % frame.GetLine();
+				  + CFormat(":%u") % frame.GetLine();
 		} else {
 			btLine += " (Unknown file/line)";
 		}
@@ -164,11 +254,10 @@ public:
 	wxString m_trace;
 };
 
-
 wxString get_backtrace(unsigned n)
 {
 	MuleStackWalker walker; // Texas ranger?
-	walker.Walk(n); // Skip this one and Walk() also!
+	walker.Walk(n);         // Skip this one and Walk() also!
 
 	return walker.m_trace;
 }
@@ -178,24 +267,18 @@ wxString get_backtrace(unsigned n)
 // Do_not_auto_remove -- needed for dl_iterate_phdr on PIE-base lookup
 #include <link.h> // IWYU pragma: keep
 
-// PIE relocation offset for the main executable -- subtracted from
-// runtime backtrace addresses before they're handed to either bfd or
-// addr2line, both of which expect link-time virtual addresses.  0 for
-// non-PIE binaries.  Populated lazily by init_pie_base() so both the
-// bfd path (via init_backtrace_info()) and the addr2line fallback
-// (via get_backtrace()) can rely on it.
+// PIE relocation offset for the main executable, subtracted from runtime
+// backtrace addresses before they reach bfd or addr2line, which both expect
+// link-time addresses. 0 for non-PIE. Populated lazily by init_pie_base().
 static intptr_t s_pie_base = 0;
 static bool s_pie_base_init = false;
 
 static int find_pie_base_cb(struct dl_phdr_info *info, size_t /*size*/, void *data)
 {
-	// The main executable is the first entry in dl_iterate_phdr's
-	// callback order and is identified by an empty dlpi_name (shared
-	// libraries have their path; the executable has "").  dlpi_addr
-	// is the relocation offset applied at load time: 0 for ET_EXEC
-	// (non-PIE), random for ET_DYN (PIE).  Capture it once.
+	// The main executable is dl_iterate_phdr's first callback and has an empty
+	// dlpi_name. dlpi_addr is the load-time relocation: 0 for ET_EXEC.
 	if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0') {
-		*reinterpret_cast<intptr_t*>(data) = static_cast<intptr_t>(info->dlpi_addr);
+		*reinterpret_cast<intptr_t *>(data) = static_cast<intptr_t>(info->dlpi_addr);
 		return 1; // stop iteration
 	}
 	return 0;
@@ -211,93 +294,84 @@ static void init_pie_base()
 
 #ifdef HAVE_BFD
 
-static bfd* s_abfd;
-static asymbol** s_symbol_list;
+static bfd *s_a_bfd;
+static asymbol **s_symbol_list;
 static bool s_have_backtrace_symbols = false;
-static const char* s_file_name;
-static const char* s_function_name;
+static const char *s_file_name;
+static const char *s_function_name;
 static unsigned int s_line_number;
 static int s_found;
 
-
 /*
-* read all symbols in the executable into an array
-* and return the pointer to the array in symbol_list.
-* Also return the number of actual symbols read
-* If there's any error, return -1
-*/
-static int get_backtrace_symbols(bfd *abfd, asymbol ***symbol_list_ptr)
+ * Read all symbols in the executable into an array, returning the count, or
+ * -1 on error.
+ */
+static int get_backtrace_symbols(bfd *a_bfd, asymbol ***symbol_list_ptr)
 {
-	int vectorsize = bfd_get_symtab_upper_bound(abfd);
+	int vectorsize = bfd_get_symtab_upper_bound(a_bfd);
 
 	if (vectorsize < 0) {
-		fprintf (stderr, "Error while getting vector size for backtrace symbols : %s",
+		fprintf(stderr,
+			"Error while getting vector size for backtrace symbols : %s",
 			bfd_errmsg(bfd_get_error()));
 		return -1;
 	}
 
 	if (vectorsize == 0) {
-		fprintf (stderr, "Error while getting backtrace symbols : No symbols (%s)",
+		fprintf(stderr,
+			"Error while getting backtrace symbols : No symbols (%s)",
 			bfd_errmsg(bfd_get_error()));
 		return -1;
 	}
 
-	*symbol_list_ptr = (asymbol**)malloc(vectorsize);
+	*symbol_list_ptr = (asymbol **)malloc(vectorsize);
 
 	if (*symbol_list_ptr == NULL) {
-		fprintf (stderr, "Error while getting backtrace symbols : Cannot allocate memory");
+		fprintf(stderr, "Error while getting backtrace symbols : Cannot allocate memory");
 		return -1;
 	}
 
-	vectorsize = bfd_canonicalize_symtab(abfd, *symbol_list_ptr);
+	vectorsize = bfd_canonicalize_symtab(a_bfd, *symbol_list_ptr);
 
 	if (vectorsize < 0) {
-		fprintf(stderr, "Error while getting symbol table : %s",
-			bfd_errmsg(bfd_get_error()));
+		fprintf(stderr, "Error while getting symbol table : %s", bfd_errmsg(bfd_get_error()));
 		return -1;
 	}
 
 	return vectorsize;
 }
 
-
 /*
-* print file, line and function information for address
-* The info is actually set into global variables. This
-* function is called from the iterator bfd_map_over_sections
-*
-*/
+ * Set file, line and function information for an address into globals.
+ * Called from the bfd_map_over_sections iterator.
+ */
 void init_backtrace_info()
 {
 	bfd_init();
-	s_abfd = bfd_openr("/proc/self/exe", NULL);
+	s_a_bfd = bfd_openr("/proc/self/exe", NULL);
 
-	if (s_abfd == NULL) {
-		fprintf(stderr, "Error while opening file for backtrace symbols : %s",
+	if (s_a_bfd == NULL) {
+		fprintf(stderr,
+			"Error while opening file for backtrace symbols : %s",
 			bfd_errmsg(bfd_get_error()));
 		return;
 	}
 
-	if (!(bfd_check_format_matches(s_abfd, bfd_object, NULL))) {
-		fprintf (stderr, "Error while init. backtrace symbols : %s",
-			bfd_errmsg (bfd_get_error ()));
-		bfd_close(s_abfd);
+	if (!(bfd_check_format_matches(s_a_bfd, bfd_object, NULL))) {
+		fprintf(stderr, "Error while init. backtrace symbols : %s", bfd_errmsg(bfd_get_error()));
+		bfd_close(s_a_bfd);
 		return;
 	}
 
-	s_have_backtrace_symbols = (get_backtrace_symbols(s_abfd, &s_symbol_list) > 0);
+	s_have_backtrace_symbols = (get_backtrace_symbols(s_a_bfd, &s_symbol_list) > 0);
 
-	// Same PIE-offset lookup the addr2line fallback uses; without
-	// translating backtrace() runtime PCs to link-time addresses,
-	// bfd's section-bounds check would reject every amule frame and
-	// every amule frame symbolicates to "??" on modern PIE-by-default
-	// distros.  init_pie_base() is idempotent; non-PIE binaries get
-	// s_pie_base = 0 so the eventual subtraction is a no-op.
+	// Same PIE-offset lookup the addr2line fallback uses: untranslated PCs fail
+	// bfd's section-bounds check and every amule frame symbolicates to "??" on
+	// PIE-by-default distros. init_pie_base() is idempotent.
 	init_pie_base();
 }
 
-
-void get_file_line_info(bfd *abfd, asection *section, void* _address)
+void get_file_line_info(bfd *a_bfd, asection *section, void *_address)
 {
 	wxASSERT(s_symbol_list);
 
@@ -311,15 +385,11 @@ void get_file_line_info(bfd *abfd, asection *section, void* _address)
 
 	bfd_vma vma = section->vma;
 
-	// Translate runtime PC back to a link-time address so it lines up
-	// with bfd's section vmas.  s_pie_base captured by init_backtrace_info
-	// is the executable's PIE relocation offset; 0 on non-PIE so this is
-	// a no-op there.  Library frames (libc, libwx, ...) come through with
-	// runtime addresses far outside amule's link-time vma range; after
-	// the subtraction they're either negative-wrapped to huge unsigned
-	// values or still way outside, and the section-bounds check below
-	// continues to skip them as it did before.
-	unsigned long address = (unsigned long)_address - s_pie_base;
+	// Translate the runtime PC back to a link-time address so it lines up with
+	// bfd's section vmas. 0 on non-PIE, so a no-op there. Library frames land
+	// far outside amule's range either way, and the bounds check below still
+	// skips them.
+	uintptr_t address = (uintptr_t)_address - s_pie_base;
 	if (address < vma) {
 		return;
 	}
@@ -329,18 +399,18 @@ void get_file_line_info(bfd *abfd, asection *section, void* _address)
 		return;
 	}
 
-	s_found =  bfd_find_nearest_line(abfd, section, s_symbol_list,
-		address - vma, &s_file_name, &s_function_name, &s_line_number);
+	s_found = bfd_find_nearest_line(
+		a_bfd, section, s_symbol_list, address - vma, &s_file_name, &s_function_name, &s_line_number);
 }
 
 #endif // HAVE_BFD
 
-static wxString demangle(const wxString& function)
+static wxString demangle(const wxString &function)
 {
 #ifdef HAVE_CXXABI
 	wxString result;
 
-	if (function.Mid(0,2) == "_Z") {
+	if (function.Mid(0, 2) == "_Z") {
 		int status;
 		char *demangled = abi::__cxa_demangle(function.mb_str(), NULL, NULL, &status);
 
@@ -359,13 +429,12 @@ static wxString demangle(const wxString& function)
 #endif
 }
 
-
 // Print a stack backtrace if available
 wxString get_backtrace(unsigned n)
 {
 #ifdef HAVE_EXECINFO
 	// (stkn) create backtrace
-	void *bt_array[100];	// 100 should be enough ?!?
+	void *bt_array[100]; // 100 should be enough ?!?
 	char **bt_strings;
 	int num_entries;
 
@@ -394,7 +463,7 @@ wxString get_backtrace(unsigned n)
 		if (posLPar == -1 || posRPar == -1) {
 			if (posLBra == -1 || posRBra == -1) {
 				/* It is important to have exactly num_entries
-				* addresses in AllAddresses */
+				 * addresses in AllAddresses */
 				AllAddresses += "0x0000000 ";
 				continue;
 			}
@@ -417,7 +486,7 @@ wxString get_backtrace(unsigned n)
 			}
 		}
 		/* Address */
-		if ( posLBra == -1 || posRBra == -1) {
+		if (posLBra == -1 || posRBra == -1) {
 			address[i] = "0x0000000";
 		} else {
 			len = posRBra - posLBra - 1;
@@ -425,6 +494,9 @@ wxString get_backtrace(unsigned n)
 			AllAddresses += address[i] + " ";
 		}
 	}
+	// bt_strings is backtrace_symbols()'s char** block; passing it through
+	// free()'s void* is the documented idiom.
+	// NOLINTNEXTLINE(bugprone-multi-level-implicit-pointer-conversion)
 	free(bt_strings);
 
 	/* Get line numbers from addresses */
@@ -441,12 +513,13 @@ wxString get_backtrace(unsigned n)
 		s_file_name = NULL;
 		s_function_name = NULL;
 		s_line_number = 0;
-		s_found = false ;
+		s_found = false;
 
 		unsigned long addr;
-		address[i].ToULong(&addr,0); // As it's "0x" prepended, wx will read it as base 16. Hopefully.
+		address[i].ToULong(
+			&addr, 0); // As it's "0x" prepended, wx will read it as base 16. Hopefully.
 
-		bfd_map_over_sections(s_abfd, get_file_line_info, (void*)addr);
+		bfd_map_over_sections(s_a_bfd, get_file_line_info, (void *)addr);
 
 		if (s_found) {
 			wxString function = wxConvLibc.cMB2WX(s_function_name);
@@ -455,58 +528,50 @@ wxString get_backtrace(unsigned n)
 				function = demangled;
 				funcname[i] = demangled;
 			}
-			out.Insert(wxConvLibc.cMB2WX(s_function_name),i*2);
-			out.Insert(CFormat("%s:%u") % wxString(wxConvLibc.cMB2WX(s_file_name)) % s_line_number, i*2+1);
+			out.Insert(wxConvLibc.cMB2WX(s_function_name), i * 2);
+			out.Insert(
+				CFormat("%s:%u") % wxString(wxConvLibc.cMB2WX(s_file_name)) % s_line_number,
+				i * 2 + 1);
 		} else {
-			out.Insert("??",i*2);
-			out.Insert("??",i*2+1);
+			out.Insert("??", i * 2);
+			out.Insert("??", i * 2 + 1);
 		}
 	}
 
 	hasLineNumberInfo = true;
 
-#else	/* !HAVE_BFD */
+#else /* !HAVE_BFD */
 	if (wxThread::IsMain()) {
-		// Translate runtime PCs to link-time addresses before handing
-		// them to addr2line, otherwise PIE binaries (the default on
-		// modern distros) return "??" for every amule frame -- the
-		// same PIE bug the bfd path had before #677, exposed here in
-		// the no-libbfd fallback.  init_pie_base() leaves s_pie_base
-		// at 0 for non-PIE binaries, so this loop is a no-op there.
+		// Translate runtime PCs to link-time addresses first, or PIE binaries
+		// return "??" for every amule frame -- the bug #677 fixed on the bfd
+		// path, exposed again here. A no-op for non-PIE.
 		init_pie_base();
 		wxString translatedAddresses;
 		for (int i = 0; i < num_entries; ++i) {
 			unsigned long addr = 0;
 			address[i].ToULong(&addr, 0);
-			translatedAddresses += CFormat("0x%lx ")
-				% static_cast<unsigned long>(addr - s_pie_base);
+			translatedAddresses +=
+				CFormat("0x%lx ") % static_cast<unsigned long>(addr - s_pie_base);
 		}
 
+		// Its stderr would be ours, which may be a pipe nobody drains: a warning there would
+		// block it, and the report with it.
 		wxString command;
-		command << "addr2line -C -f -s -e /proc/" <<
-		getpid() << "/exe " << translatedAddresses;
-		// The output of the command is this wxArrayString, in which
-		// the even elements are the function names, and the odd elements
-		// are the line numbers.
+		command << "addr2line -C -f -s -e /proc/" << getpid() << "/exe " << translatedAddresses
+			<< "2>/dev/null";
+		// Even elements of the output are function names, odd ones line numbers.
 
-		// Use popen() rather than wxExecute() here.  GUI wxExecute(cmd,
-		// out) on Linux waits for the child via wxGUIAppTraits::
-		// WaitForChild, which runs a nested wx event loop -- and that
-		// loop dispatches whatever is pending in the wx event queue.
-		// If the assert that brought us into get_backtrace() came from
-		// a periodic event handler (e.g. OnCoreTimer), the nested loop
-		// fires the same handler again, re-enters wxASSERT, and the
-		// second-level wx assert handler can't run amule's reentrantly
-		// so it falls through to wxTrap()'s int3 -> SIGTRAP.  popen()
-		// is a plain fork+waitpid pipeline with no wx involvement, so
-		// the reentrance path doesn't exist.
-		FILE* pipe = popen((const char*)command.mb_str(), "r");
+		// popen() rather than wxExecute(): on Linux the GUI wxExecute waits via
+		// wxGUIAppTraits::WaitForChild, which runs a nested wx event loop. If the
+		// assert that brought us here came from a periodic handler, that loop
+		// fires the same handler again and the second-level assert handler falls
+		// through to wxTrap()'s int3. popen() is fork+waitpid with no wx in it.
+		FILE *pipe = popen((const char *)command.mb_str(), "r");
 		if (pipe) {
 			char line[1024];
 			while (fgets(line, sizeof(line), pipe)) {
 				size_t len = std::strlen(line);
-				while (len > 0
-					&& (line[len-1] == '\n' || line[len-1] == '\r')) {
+				while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
 					line[--len] = '\0';
 				}
 				out.Add(wxConvLibc.cMB2WX(line));
@@ -517,15 +582,15 @@ wxString get_backtrace(unsigned n)
 		}
 	}
 
-#endif	/* HAVE_BFD / !HAVE_BFD */
+#endif /* HAVE_BFD / !HAVE_BFD */
 
 	wxString trace;
 	// Remove 'n+1' first entries (+1 because of this function)
-	for (int i = n+1; i < num_entries; ++i) {
+	for (int i = n + 1; i < num_entries; ++i) {
 		/* If we have no function name, use the result from addr2line */
 		if (funcname[i].IsEmpty()) {
 			if (hasLineNumberInfo) {
-				funcname[i] = out[2*i];
+				funcname[i] = out[2 * i];
 			} else {
 				funcname[i] = "??";
 			}
@@ -533,13 +598,13 @@ wxString get_backtrace(unsigned n)
 		wxString btLine;
 		btLine << "[" << i << "] " << funcname[i] << " in ";
 		/* If addr2line did not find a line number, use bt_string */
-		if (!hasLineNumberInfo || out[2*i+1].Mid(0,2) == "??") {
+		if (!hasLineNumberInfo || out[2 * i + 1].Mid(0, 2) == "??") {
 			btLine += libname[i] + "[" + address[i] + "]";
 		} else if (hasLineNumberInfo) {
 #if TOO_VERBOSE_BACKTRACE
-			btLine += out[2*i+1];
+			btLine += out[2 * i + 1];
 #else
-			btLine += out[2*i+1].AfterLast('/');
+			btLine += out[2 * i + 1].AfterLast('/');
 #endif
 		} else {
 			btLine += libname[i];
@@ -549,16 +614,17 @@ wxString get_backtrace(unsigned n)
 	}
 
 	return trace;
-#else /* !HAVE_EXECINFO */
+#else  /* !HAVE_EXECINFO */
 	fprintf(stderr, "--== cannot generate backtrace ==--\n\n");
 	return "";
 #endif /* HAVE_EXECINFO */
 }
 
-#elif defined( __APPLE__ )
+#elif defined(__APPLE__)
 
-// According to sources, parts of this code originate at http://www.tlug.org.za/wiki/index.php/Obtaining_a_stack_trace_in_C_upon_SIGSEGV
-// which doesn't exist anymore.
+// According to sources, parts of this code originate at
+// http://www.tlug.org.za/wiki/index.php/Obtaining_a_stack_trace_in_C_upon_SIGSEGV which doesn't exist
+// anymore.
 
 // Other code (stack frame list and demangle related) has been modified from code with license:
 
@@ -575,13 +641,15 @@ wxString get_backtrace(unsigned n)
 class stack_frame
 {
 public:
-	stack_frame(const void * f_instruction, const std::string& f_function) : frame_instruction(f_instruction), frame_function(f_function) {};
+	stack_frame(const void *f_instruction, const std::string &f_function)
+	: frame_instruction(f_instruction)
+	, frame_function(f_function) {};
 
 	const void *instruction() const { return frame_instruction; }
-	const std::string& function() const { return frame_function; }
+	const std::string &function() const { return frame_function; }
 
 private:
-	const void * frame_instruction;
+	const void *frame_instruction;
 	const std::string frame_function;
 };
 
@@ -594,22 +662,22 @@ std::string demangle(const char *name)
 		if ((d = abi::__cxa_demangle(name, 0, 0, &status))) {
 			ret = d;
 		}
-	} catch(...) {  }
+	} catch (...) {
+	}
 
 	std::free(d);
 	return ret;
 }
 
-
 void fill_frames(std::list<stack_frame> &frames)
 {
 	try {
-		void **fp = (void **) __builtin_frame_address (1);
+		void **fp = (void **)__builtin_frame_address(1);
 		void *saved_pc = NULL;
 
 		// First frame is skipped
 		while (fp != NULL) {
-			fp = (void**)(*fp);
+			fp = (void **)(*fp);
 			if (*fp == NULL) {
 				break;
 			}
@@ -626,7 +694,8 @@ void fill_frames(std::list<stack_frame> &frames)
 				Dl_info info;
 
 				if (dladdr(saved_pc, &info)) {
-					frames.push_back(stack_frame(saved_pc, demangle(info.dli_sname) + " in " + info.dli_fname));
+					frames.push_back(stack_frame(saved_pc,
+						demangle(info.dli_sname) + " in " + info.dli_fname));
 				}
 			}
 		}
@@ -669,7 +738,390 @@ void print_backtrace(unsigned n)
 	wxString trace = get_backtrace(n);
 
 	// This is because the string is ansi anyway, and the conv classes are very slow
-	fprintf(stderr, "%s\n", (const char*)unicode2char(trace));
+	fprintf(stderr, "%s\n", (const char *)unicode2char(trace));
 }
+
+// Set by SuppressNextAbortBacktrace(). sig_atomic_t because the handler reads it; volatile because
+// the write and the read are in different control flows and nothing else orders them.
+static volatile sig_atomic_t s_suppressAbortBacktrace = 0;
+
+void SuppressNextAbortBacktrace()
+{
+	s_suppressAbortBacktrace = 1;
+}
+
+// One-shot, consumed by the first trap on the thread that armed it. Not thread_local: on macOS the
+// first touch of a TLS block calls into dyld and allocates, and on another thread the handler would
+// be that first touch.
+static volatile sig_atomic_t s_suppressTrapBacktrace = 0;
+#ifndef __WINDOWS__
+static volatile pthread_t s_trapSuppressOwner;
+#endif
+
+void SuppressNextTrapBacktrace()
+{
+#ifndef __WINDOWS__
+	s_trapSuppressOwner = pthread_self();
+#endif
+	s_suppressTrapBacktrace = 1;
+}
+
+void SuppressTrapBacktraceIfWxWillTrap()
+{
+#if wxDEBUG_LEVEL
+	if (wxTrapInAssert) {
+		SuppressNextTrapBacktrace();
+	}
+#endif
+}
+
+// -1 until a caller redirects; read by the handler, so sig_atomic_t rather than int.
+static volatile sig_atomic_t s_abortRedirectFd = -1;
+
+// Where the console copy goes when fd 2 is not it; see the header.
+static volatile sig_atomic_t s_abortConsoleFd = -1;
+
+// Written once before any crash, read from a handler, so a fixed buffer rather than a wxString.
+// The length is kept with it: strlen() is not on the async-signal-safe list.
+static char s_versionLine[256] = { 0 };
+static volatile sig_atomic_t s_versionLineLen = 0;
+
+void SetFatalAbortRedirectFd(int fd)
+{
+	s_abortRedirectFd = fd;
+}
+
+void SetFatalAbortConsoleFd(int fd)
+{
+	s_abortConsoleFd = fd;
+}
+
+void SetFatalAbortVersionLine(const char *text)
+{
+	if (text == nullptr) {
+		s_versionLine[0] = '\0';
+		s_versionLineLen = 0;
+		return;
+	}
+	const int written = std::snprintf(s_versionLine, sizeof(s_versionLine), "%s\n", text);
+	if (written < 0) {
+		// Encoding failure: nothing was written, so the buffer still holds whatever it held.
+		// Reporting a length here would paste uninitialised bytes into a public issue.
+		s_versionLine[0] = '\0';
+		s_versionLineLen = 0;
+		return;
+	}
+	if (static_cast<size_t>(written) < sizeof(s_versionLine)) {
+		s_versionLineLen = written;
+		return;
+	}
+	// Truncated. The character lost is the trailing newline, which would glue the first
+	// backtrace frame onto the version line, so put it back over the last byte.
+	s_versionLine[sizeof(s_versionLine) - 2] = '\n';
+	s_versionLineLen = static_cast<int>(sizeof(s_versionLine) - 1);
+}
+
+#ifndef __WINDOWS__
+static int AbortRedirectFd()
+{
+	return s_abortRedirectFd;
+}
+#endif
+
+// Whether the console is worth a copy. With no redirect it is the only sink there is. With one, the
+// caller decides: amuleapi passes stderrUsable = false because its fd 2 is the tee pipe, and that
+// pipe's pump writes into the very log the reserved descriptor names, so a console copy would land
+// there twice. SameFile() cannot catch that, since it compares a pipe against a file.
+// The console copy's destination: the descriptor a caller handed over, else fd 2 itself.
+static int AbortConsoleFd(int fallback)
+{
+	return s_abortConsoleFd >= 0 ? s_abortConsoleFd : fallback;
+}
+
+#ifndef __WINDOWS__
+// write(2) can return short, and returns EINTR if a signal lands mid-call. Looping is what makes
+// the banner arrive whole; a partial one splices into whatever glibc printed and reads as garbage.
+static void WriteAll(int fd, const char *data, size_t len)
+{
+	// Waiting out a sink that is merely busy, bounded so a handler cannot sit here forever. A
+	// second is far longer than a report needs and far shorter than the alarm.
+	const int kStallMs = 50;
+	const int kMaxStalls = 20;
+
+	int stalls = 0;
+	while (len > 0) {
+		const ssize_t written = write(fd, data, len);
+		if (written > 0) {
+			data += written;
+			len -= static_cast<size_t>(written);
+			continue;
+		}
+		if (written < 0 && errno == EINTR) {
+			continue;
+		}
+		if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			// Not gone, just not ready. This is reachable: poll(POLLOUT) on a pipe
+			// promises only PIPE_BUF, and a 64-frame backtrace is bigger than that, so
+			// a non-blocking sink goes short partway through a report that had already
+			// passed the probe. Returning here would truncate it mid-line.
+			if (++stalls > kMaxStalls) {
+				return;
+			}
+			struct pollfd wait;
+			wait.fd = fd;
+			wait.events = POLLOUT;
+			wait.revents = 0;
+			(void)poll(&wait, 1, kStallMs);
+			continue;
+		}
+		return; // EBADF, EPIPE and friends: there really is nowhere left to report this
+	}
+}
+
+// Whether a descriptor can take a write right now. A wedged journald socket or a pipe whose reader
+// has stopped answers no, and a reporting path with a copy already out elsewhere skips it rather
+// than blocking. poll() is on the async-signal-safe list.
+static bool FdCanTakeAWrite(int fd)
+{
+	// A budget rather than a poll of zero. In a container without a tty fd 2 is a pipe, and a
+	// reader that is merely behind would otherwise cost the `docker logs` copy on the instant
+	// the buffer happens to be full. Long enough to ride out a busy reader, short enough that a
+	// genuinely wedged sink is still skipped well inside the alarm.
+	const int kProbeMs = 100;
+
+	struct pollfd probe;
+	probe.fd = fd;
+	probe.events = POLLOUT;
+	probe.revents = 0;
+	return poll(&probe, 1, kProbeMs) == 1 && (probe.revents & POLLOUT) != 0;
+}
+
+// Two descriptors naming one file, so a report written to both would arrive twice. fstat() is on
+// the async-signal-safe list, which matters for the caller that runs from a signal handler.
+static bool SameFile(int a, int b)
+{
+	struct stat sa;
+	struct stat sb;
+	return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+#endif
+
+int ReserveCrashFd(int reserved, std::FILE *fp)
+{
+#ifdef __WINDOWS__
+	// An open handle blocks rename() on Windows, and the SIGABRT handler this feeds never runs
+	// there: wx goes through SEH and ExitProcess() instead. Reserve nothing.
+	(void)fp;
+	return reserved;
+#else
+	if (fp == nullptr) {
+		return reserved;
+	}
+	const int fd = fileno(fp);
+	if (fd < 0) {
+		return reserved;
+	}
+	// FD_CLOEXEC on every path: this descriptor is deliberately never closed, so without it the
+	// logfile would be held open by every child aMule spawns (wxExecute in FileLaunch and
+	// friends). dup() and dup2() both clear the flag, so it is set again after each.
+	if (reserved < 0) {
+		const int dupped = dup(fd);
+		if (dupped >= 0) {
+			(void)fcntl(dupped, F_SETFD, FD_CLOEXEC);
+		}
+		return dupped;
+	}
+	// dup2() onto the number already handed out, so the handler's copy follows the reopen. A
+	// failure leaves it on the previous file, which is still better than a closed descriptor.
+	(void)dup2(fd, reserved);
+	(void)fcntl(reserved, F_SETFD, FD_CLOEXEC);
+	return reserved;
+#endif
+}
+
+#ifdef HAVE_EXECINFO
+
+// sizeof - 1 rather than strlen(): strlen is not on the async-signal-safe list, and for a literal
+// the length is known at compile time anyway.
+#define WRITE_LITERAL(fd, lit) WriteAll((fd), (lit), sizeof(lit) - 1)
+
+static void WriteAbortReport(int fd, int sig, void *const *frames, int count)
+{
+	WRITE_LITERAL(
+		fd, "\n-------------------------=| FATAL BACKTRACE FOLLOWS |=-------------------------\n");
+	// Fixed literals rather than a formatted name: nothing here may allocate or call snprintf.
+	if (sig == SIGTRAP || sig == SIGILL) {
+		// Same construct, different encoding: __builtin_trap() is brk on arm64 and ud2 on
+		// x86_64, so the very same corruption check arrives as a different signal per target.
+		if (sig == SIGILL) {
+			WRITE_LITERAL(fd, "aMule was killed by an illegal instruction (SIGILL).\n");
+		} else {
+			WRITE_LITERAL(fd, "aMule was killed by a trap (SIGTRAP).\n");
+		}
+		WRITE_LITERAL(fd,
+			"An allocator or a hardened library check found state it would not continue\n"
+			"past. The frames below are where the damage was NOTICED, not where it was\n"
+			"caused. Please report them at\n"
+			"    https://github.com/amule-org/amule/issues\n\n");
+	} else {
+		WRITE_LITERAL(fd,
+			"aMule was aborted (SIGABRT). If this followed a glibc allocator message such as\n"
+			"'double free or corruption', the frames below are where the damage was NOTICED,\n"
+			"not where it was caused. Please report them at\n"
+			"    https://github.com/amule-org/amule/issues\n\n");
+	}
+	// Which build produced this. Pasted reports are useless without it, and a handler cannot
+	// format one, so it was written into a fixed buffer before the crash.
+	if (s_versionLineLen > 0) {
+		WriteAll(fd, s_versionLine, static_cast<size_t>(s_versionLineLen));
+	}
+	if (count > 0) {
+		backtrace_symbols_fd(frames, count, fd);
+	} else {
+		WRITE_LITERAL(fd, "* Could not generate backtrace\n");
+	}
+	WRITE_LITERAL(
+		fd, "-------------------------------------------------------------------------------\n");
+}
+
+// wx's own SIGILL disposition, saved at install time. See InstallFatalAbortHandler().
+static struct sigaction s_prevIll;
+static volatile sig_atomic_t s_havePrevIll = 0;
+
+extern "C" void MuleFatalAbortHandler(int sig)
+{
+	// Bound the handler before doing anything that can block. backtrace() unwinds through
+	// dl_iterate_phdr(), which takes the loader's load lock, so an abort that interrupted
+	// another thread inside dlopen()/dlclose() would wait here forever. A process that hangs is
+	// worse than one that dies without a trace: a supervisor watching for a non-zero exit never
+	// restarts it. The install-time warm-up removes the dlopen this handler would do itself, not
+	// a lock some other thread already holds. SIG_DFL first, in case something installed a
+	// SIGALRM handler; both calls are async-signal-safe.
+	//
+	// SA_RESETHAND resets only the delivered signal, so one of the three can re-enter through
+	// another. Re-entry gets no report, no fresh alarm and no chain, or the bound the first entry
+	// set would keep sliding. Never cleared: one report is all a dying process owes anyone.
+	static volatile sig_atomic_t s_inHandler = 0;
+	const bool reentered = s_inHandler != 0;
+	s_inHandler = 1;
+
+	if (!reentered) {
+		signal(SIGALRM, SIG_DFL);
+		alarm(10);
+	}
+
+	// Both flags cover one death only, so both are consumed here. The trap one also has to be the
+	// arming thread's, because a trap on any other thread is a real one.
+	const bool trapArmed = sig == SIGTRAP && s_suppressTrapBacktrace != 0;
+	const bool trapSuppressed = trapArmed && pthread_equal(s_trapSuppressOwner, pthread_self()) != 0;
+	const bool suppressed = s_suppressAbortBacktrace != 0 || trapSuppressed;
+	s_suppressAbortBacktrace = 0;
+	if (trapSuppressed) {
+		s_suppressTrapBacktrace = 0;
+	}
+
+	if (!suppressed && !reentered) {
+		// 64 frames: the deepest real trace on amule-org/amule#1338 was 31, and the array is
+		// on the handler's stack, which is the process stack here rather than a sigaltstack.
+		void *frames[64];
+		const int count = backtrace(frames, 64);
+
+		// Both sinks, the way EmergencyLog() already reports the SIGSEGV path: the file is
+		// the copy that survives a daemon, the console is the one an operator reads out of
+		// `docker logs`. Written to the descriptors directly rather than dup2()ed over fd 2,
+		// so neither sink costs the other. Ordering as in EmitTerminateChunk: whichever sink
+		// can be probed goes first, because the other one cannot be.
+		const int redirect = s_abortRedirectFd;
+		const int console = AbortConsoleFd(STDERR_FILENO);
+		const bool haveDurable = redirect >= 0 && !SameFile(redirect, console);
+		const bool consoleFirst = FdCanTakeAWrite(console);
+
+		if (consoleFirst) {
+			WriteAbortReport(console, sig, frames, count);
+		}
+		if (haveDurable) {
+			WriteAbortReport(redirect, sig, frames, count);
+		}
+		if (!consoleFirst && !haveDurable) {
+			WriteAbortReport(console, sig, frames, count);
+		}
+	}
+
+	// wx claims SIGILL too, so installing ours on top took OnFatalException() away from every ud2
+	// death on x86_64. Chain to whoever held it, so the frames above add to wx's report instead of
+	// replacing it. Called, not re-raised: SA_RESETHAND has already restored SIG_DFL. Only the
+	// plain sa_handler form, because a SA_SIGINFO one needs a siginfo_t we do not have.
+	if (!reentered && sig == SIGILL && s_havePrevIll != 0 && (s_prevIll.sa_flags & SA_SIGINFO) == 0 &&
+		s_prevIll.sa_handler != SIG_DFL && s_prevIll.sa_handler != SIG_IGN) {
+		// A bound of its own, not our leftovers: wx symbolicates, and get_backtrace() popen()s
+		// addr2line on the non-BFD path.
+		alarm(10);
+		s_prevIll.sa_handler(sig);
+	}
+
+	// Die of the signal that arrived, rather than returning. Returning would swallow a plain
+	// `kill -ABRT`, and for SIGTRAP it is not survivable at all: the trap instruction is still
+	// the resume address, so it re-executes and traps again forever.
+	//
+	// SA_RESETHAND is not enough to make that raise terminate. Measured on macOS arm64: a
+	// SIGTRAP from a trap instruction arrives through the Mach exception path, the reset does
+	// not take, and the handler is re-entered on every re-execution. Restore the default
+	// explicitly, and unblock, because the signal is masked inside its own handler -- otherwise
+	// the raise only marks it pending for a return that never comes.
+	signal(sig, SIG_DFL);
+	sigset_t unblock;
+	sigemptyset(&unblock);
+	sigaddset(&unblock, sig);
+	pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+	raise(sig);
+}
+
+void InstallFatalAbortHandler()
+{
+	// glibc's backtrace() dlopen()s libgcc's unwinder on first use, which allocates. Doing that
+	// for the first time inside the handler is exactly what this design exists to avoid, so
+	// force the lazy init now, while the heap is still sound.
+	//
+	// Load-bearing, not belt and braces: measured on glibc 2.43 against a smashed top-chunk
+	// size, a handler without this warm-up printed nothing at all -- backtrace() reached the
+	// corruption through its own first-use allocation and the process died mid-report. The same
+	// handler with the warm-up printed the full trace.
+	void *warmup[1];
+	(void)backtrace(warmup, 1);
+
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = MuleFatalAbortHandler;
+	sigemptyset(&sa.sa_mask);
+	// SA_RESETHAND so a fault inside the handler cannot loop back into it.
+	sa.sa_flags = SA_RESETHAND;
+	sigaction(SIGABRT, &sa, nullptr);
+	// macOS libmalloc reports some heap corruption with a trap instruction instead of abort(),
+	// and hardened libc++ and __builtin_trap() do the same. Without these the backtrace this
+	// file exists for is missing for exactly those deaths.
+	//
+	// Both signals, because the encoding is per-target: __builtin_trap() is brk on arm64, which
+	// raises SIGTRAP, and ud2 on x86_64, which raises SIGILL. Installing only one covers only
+	// half the machines we ship to.
+	//
+	// Debuggers are unaffected: lldb and gdb take these through Mach exception ports and
+	// ptrace, ahead of signal delivery.
+	sigaction(SIGTRAP, &sa, nullptr);
+	// SIGILL keeps wx's disposition, which the handler chains into. So this must run after
+	// wxHandleFatalExceptions(true), or there is nothing to chain to.
+	memset(&s_prevIll, 0, sizeof(s_prevIll));
+	if (sigaction(SIGILL, &sa, &s_prevIll) == 0) {
+		s_havePrevIll = 1;
+	}
+}
+
+#else /* !HAVE_EXECINFO */
+
+void InstallFatalAbortHandler()
+{
+	// Nothing to print without backtrace(); leave the default disposition alone.
+}
+
+#endif /* HAVE_EXECINFO */
 
 // File_checked_for_headers

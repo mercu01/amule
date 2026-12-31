@@ -1,0 +1,536 @@
+//
+// This file is part of the aMule Project.
+//
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
+//
+// Any parts of this program derived from the xMule, lMule or eMule project,
+// or contributed by third-party developers are copyrighted by their
+// respective authors.
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
+//
+
+#ifndef PEERADDRESSING_H
+#define PEERADDRESSING_H
+
+#include "NetworkAddress.h"
+
+#include <cstddef>
+#include <cstdint>
+
+/**
+ * What identifies a peer, once a peer can be IPv6.
+ *
+ * These value policies support peer-address widening at production call sites.
+ * Socket ingress already canonicalizes mapped IPv4; local unmapping here stays defensive.
+ *
+ * Three separate questions live here, and they deliberately give different answers for the same
+ * address:
+ *
+ *  - **Identity.** Two peers are the same peer iff they have the same index key. Aggregating
+ *    distinct hosts here would merge them. Keeping absence separate from 0.0.0.0 is hardening,
+ *    not a fix for an observed bug: a client constructed without a socket carries address 0, so
+ *    an entry under that key would read back as banned for every such client -- but no path is
+ *    known to insert it, since every Ban() call site reaches an address-bearing client. #1314
+ *    guards the write side; see CBanRecord::Ban().
+ *  - **Rate limiting.** A budget is per *subscriber*, which under IPv6 is not per address.
+ *    Aggregating is the point here, and the amount of aggregation is a decision, not a detail.
+ *  - **Routing an inbound datagram.** Some subsystems cannot represent an IPv6 peer at all --
+ *    Kad by design, ed2k UDP obfuscation by protocol. Those boundaries are reported, never
+ *    crossed with a fabricated address.
+ *
+ * Nothing here fabricates an address. Every function that cannot answer for an address says so;
+ * an absent address stays absent all the way through.
+ */
+namespace PeerAddressing
+{
+
+/**
+ * The key a peer is indexed under.
+ *
+ * IPv4-mapped forms are collapsed to plain IPv4 here, once. A peer that connects as @c 192.0.2.1
+ * and later as @c ::ffff:192.0.2.1 is one peer over one family, and giving it two identities would
+ * let it hold two queue slots, two ban states and two credit records. CNetworkAddress deliberately
+ * does not normalise on comparison -- that keeps its ordering total -- so the normalisation is
+ * spelled out at the one place identity is decided.
+ *
+ * Everything else is returned unchanged, absence included: this never invents a key for a peer that
+ * has no address.
+ */
+inline CNetworkAddress IndexKey(const CNetworkAddress &address)
+{
+	return address.Unmapped();
+}
+
+/** A security key must identify a host; mapped IPv4 zero is unspecified too. */
+inline bool IsSecurityKey(const CNetworkAddress &address) noexcept
+{
+	const auto key = IndexKey(address);
+	return key.IsPresent() && !key.IsUnspecified();
+}
+
+/**
+ * Whether a peer with this address can be recorded in an address index.
+ *
+ * The same rule as a security key: an index entry has to name a host, and neither absence nor the
+ * unspecified address does. Indexing a peer under a key the ban record refuses would let the two
+ * disagree about the same peer.
+ */
+inline bool IsIndexable(const CNetworkAddress &address) noexcept
+{
+	return IsSecurityKey(address);
+}
+
+/**
+ * Programmatic filter-prefix matching, independent of the IPv4 filter-file parser.
+ * Width is in the canonical family, or IPv6 width for a mapped prefix. Host bits in the
+ * prefix are ignored. Prefixes are interface-independent, including at /128.
+ * A prefix matches only inside its own family: ::/0 covers every IPv6 address and no IPv4 one.
+ * An unspecified network base is valid (e.g. ::/0), but never a matching host.
+ */
+inline bool MatchesFilterPrefix(
+	const CNetworkAddress &address, const CNetworkAddress &prefix, unsigned bits) noexcept
+{
+	// ::ffff:10.0.0.0/104 is written in IPv6 width; 96 of those bits are the mapping itself.
+	if (prefix.IsIPv4Mapped() && bits >= 96) {
+		bits -= 96;
+	}
+	const auto key = IndexKey(address);
+	const auto network = IndexKey(prefix);
+	if (!IsSecurityKey(key) || network.IsAbsent() || key.IsIPv4() != network.IsIPv4() ||
+		bits > (key.IsIPv4() ? 32u : 128u)) {
+		return false;
+	}
+	return key.TruncatedToPrefix(bits) == network.TruncatedToPrefix(bits);
+}
+
+/** Inclusive, interface-independent filter range; reversed/mixed-family ranges fail. */
+inline bool MatchesFilterRange(
+	const CNetworkAddress &address, const CNetworkAddress &first, const CNetworkAddress &last) noexcept
+{
+	const auto key = IndexKey(address).WithoutScope();
+	const auto lower = IndexKey(first).WithoutScope();
+	const auto upper = IndexKey(last).WithoutScope();
+	if (!IsSecurityKey(key) || lower.IsAbsent() || upper.IsAbsent() || key.IsIPv4() != lower.IsIPv4() ||
+		key.IsIPv4() != upper.IsIPv4()) {
+		return false;
+	}
+	return lower <= key && key <= upper;
+}
+
+/**
+ * Whether this peer can be named in an ed2k wire field or an on-disk record that holds a 32-bit
+ * address.
+ *
+ * The ed2k protocol carries a peer's address as 32 bits: source exchange, the server protocol, the
+ * relayed callback, the @c .part.met.seeds file. A native IPv6 peer has no such form, so it cannot
+ * be published or persisted through them -- and must be @b omitted rather than written as a zero,
+ * which would publish "0.0.0.0" to every peer that asked for sources.
+ *
+ * The unspecified address is refused for the same reason, whether it arrives as @c 0.0.0.0 or as
+ * @c ::ffff:0.0.0.0 : it narrows successfully, to zero, which is the value the paragraph above
+ * says must never be written. Having a 32-bit form and being nameable in one are not the same
+ * question, and this predicate answers the second.
+ *
+ * Widening those formats is a protocol change and needs its own capability bit, so this predicate
+ * is the boundary until one exists.
+ */
+inline bool HasEd2kWireForm(const CNetworkAddress &address) noexcept
+{
+	std::uint32_t narrowed = 0;
+	if (!address.ToIPv4NetworkOrder(narrowed)) {
+		return false;
+	}
+	// The narrowing succeeding is not enough. 0.0.0.0 has a 32-bit form and ::ffff:0.0.0.0
+	// narrows to the same value, and writing either into these fields is the exact failure
+	// this predicate exists to prevent: a zero published as a source to every peer that asks,
+	// and persisted for the next start to dial. Absence is the correct answer for a peer we
+	// cannot name, so a value that names nobody is refused here rather than written out.
+	return narrowed != 0;
+}
+
+/**
+ * Whether an inbound ed2k UDP datagram from this peer can be de-obfuscated.
+ *
+ * This build's key is MD5 over 23 bytes -- user hash, a 32-bit address, MAGICVALUE_UDP, a random
+ * pair -- see CEncryptedDatagramSocket::DecryptReceivedClient(), where the receiver derives it from
+ * the sender's address, and EncryptSendClient() at the keyData[23] block, where the sender derives
+ * it from its own public IPv4. There is no IPv6 input to that layout, so a native IPv6 peer has no
+ * address to feed it and this build cannot obfuscate with one.
+ *
+ * That is a limit of what is implemented here, not of the protocol. emule-qt's ipv6-spec.md 3.4
+ * defines a second layout for exactly this case -- 35 bytes, the same fields with the 16 IPv6 bytes
+ * in network order in place of the 4 -- chosen from the source family rather than negotiated, which
+ * leaves IPv4 bit-identical. It cannot be probed for: both layouts are valid key material, so a
+ * wrong guess decrypts garbage that fails the magic-value check, indistinguishable from a peer that
+ * did not obfuscate at all.
+ *
+ * Two traps in that layout. The magic byte sits at offset 32, not 20, because it follows the
+ * address. eMuleAI v1.6 writes it at 20 and then copies the 16 address bytes over 16 to 31
+ * (EncryptedDatagramSocket.cpp:227 and :338), so the magic is clobbered and byte 32 is never
+ * written at all, putting a byte of stack in the key: that end cannot reproduce its own key, let
+ * alone agree with a conforming one. And the IPv4 field is a host-order uint32 written in native
+ * byte order, a historical quirk that breaks every existing IPv4 peer if it is "corrected".
+ *
+ * Implementing it depends on ingress normalisation landing first. A mapped IPv4 sender has to
+ * become plain IPv4 before this question is asked, or the receiver picks the 35-byte layout for a
+ * peer that keyed on 4 bytes and fails silently.
+ *
+ * Feeding the current derivation a zero would produce a wrong key, the packet would fail its
+ * magic-value check and be handled as junk, and nothing would record why. So the boundary is
+ * reported here instead.
+ */
+inline bool SupportsEd2kUdpObfuscation(const CNetworkAddress &address) noexcept
+{
+	return HasEd2kWireForm(address);
+}
+
+/** How far an inbound datagram from a given peer can be routed. */
+enum class EUdpRoute
+{
+	//! Not a usable endpoint: absent/unspecified address, or zero port.
+	Reject,
+	//! Full service. Everything ed2k and Kad can do for a 32-bit peer.
+	Ed2kAndKad,
+	//! ed2k only. Kad keeps its documented IPv4 interface.
+	Ed2kOnly
+};
+
+/** A UDP peer's address and advertised or observed UDP port. */
+struct UdpEndpoint
+{
+	CNetworkAddress address;
+	std::uint16_t port = 0;
+};
+
+/**
+ * Classifies an inbound datagram's endpoint for future call sites.
+ *
+ * This value policy is not wired into production handlers yet. Kad retains its IPv4 conversion
+ * boundary; native IPv6 can only select the ed2k route.
+ *
+ * Reject does not distinguish absent from unspecified: the caller holds the address and can say
+ * which in its log, exactly as CMuleUDPSocket already does.
+ */
+inline EUdpRoute ClassifyUdpPeer(const UdpEndpoint &endpoint) noexcept
+{
+	const CNetworkAddress address = IndexKey(endpoint.address);
+	if (endpoint.port == 0 || address.IsAbsent() || address.IsUnspecified()) {
+		return EUdpRoute::Reject;
+	}
+	return SupportsEd2kUdpObfuscation(address) ? EUdpRoute::Ed2kAndKad : EUdpRoute::Ed2kOnly;
+}
+
+/**
+ * Whether a client's advertised UDP port names it as the sender of a datagram that arrived from @p
+ * source, comparing both the address and UDP port.
+ *
+ * A peer advertises two ports and they are not the same number: the ed2k TCP port it accepts
+ * connections on, and the UDP port it accepts datagrams on. A lookup that identifies the sender of
+ * a datagram by the first of those matches nothing at all in the field, and does so silently -- it
+ * looks exactly like "we do not know this peer", which is also the honest answer for a stranger.
+ * Naming the port dimension in one predicate is what keeps the two apart at the call sites.
+ *
+ * Zero on either side is @b unknown, not a port, and never matches. A client we know by address
+ * carries a zero UDP port when it never advertised one, and treating that as a value to compare
+ * would make every such client a candidate for a datagram whose source port is also zero. Behind a
+ * carrier NAT one address is many peers, so that match would name an arbitrary one of them -- and
+ * the rendezvous relay vouches for whoever this lookup returns. It fails closed instead, which
+ * costs nothing: a peer that advertised no UDP port could not have been matched by an exact
+ * comparison either.
+ */
+inline bool MatchesUdpSource(const UdpEndpoint &advertised, const UdpEndpoint &source) noexcept
+{
+	return ClassifyUdpPeer(advertised) != EUdpRoute::Reject &&
+	       ClassifyUdpPeer(source) != EUdpRoute::Reject && advertised.port == source.port &&
+	       IndexKey(advertised.address) == IndexKey(source.address);
+}
+
+/**
+ * How much of an IPv6 address a rate limit is counted against.
+ *
+ * A /64 is the smallest prefix an IPv6 subscriber is normally delegated, so it is the smallest unit
+ * that behaves like "one customer". Larger aggregation (/56, /48) would put unrelated subscribers
+ * of one provider in a single bucket, where one of them could exhaust the budget for the others.
+ * The eMuleQt /128 alternative is consciously rejected: rotating addresses within a delegated /64
+ * would evade per-host accounting. This /64 policy is accounting only, never identity, index, ban
+ * or routing policy.
+ *
+ * It applies to globally routable addresses only, because those are the ones a subscriber is
+ * delegated. See RateLimitScope() for what the rest are counted against and why.
+ */
+constexpr unsigned kIPv6RateLimitPrefixBits = 64;
+
+//! How long one callback request from a scope throttles the next; also the list's eviction age.
+constexpr std::uint64_t kCallbackRequestThrottleMs = 3 * 60 * 1000;
+
+/**
+ * The address a per-peer rate limit is counted against.
+ *
+ * IPv4 counts per address, which is what the 32-bit throttles did, so an IPv4 peer's budget is
+ * unchanged. IPv6 counts per /64.
+ *
+ * That asymmetry is the whole decision. An IPv4 address is roughly a host, so per-address is per-
+ * host. An IPv6 /128 is not: a subscriber delegated a /64 can source every request from a fresh
+ * address, so a per-/128 limit counts to one forever and throttles nothing at all. Applying the
+ * IPv4 shape unchanged would therefore have been the same as removing the limit for IPv6.
+ *
+ * A mapped IPv4 address shares the IPv4 budget -- a peer must not double its allowance by
+ * respelling its address -- and absence has no budget, because it identifies nobody.
+ */
+// The scope id is dropped: a budget aggregates, where identity (IndexKey) keeps interfaces apart.
+/**
+ * Whether a /64 of this address names one subscriber.
+ *
+ * Almost everywhere it does: global unicast, unique-local and 6to4 all subnet at /64 under an
+ * allocation one party holds. The exceptions are prefixes whose /64 is shared by construction, and
+ * aggregating those would hand a budget meant for one customer to a whole population: every
+ * link-local address on every link sits under fe80::/64, every host behind one NAT64 translator
+ * under its pool, and every client of one Teredo server under a /64 built from that server's
+ * address. Four aMule hosts on an IPv6-only LAN is the concrete case -- the fourth would never get
+ * an upload slot. Those are counted per address instead, which is the strictest reading and cannot
+ * be evaded, since there is no prefix to rotate within that anyone owns.
+ *
+ * Deliberately not NetworkAddress::IsGloballyRoutableIPv6(): that answers "may this be published",
+ * so it also excludes documentation and unique-local space, where a /64 is a normal delegation.
+ */
+inline bool AggregatesAtDelegatedPrefix(const CNetworkAddress &address) noexcept
+{
+	static constexpr NetworkAddressPolicy::IPv6ExcludedPrefix kSharedPrefixes[] = {
+		{ {}, 128, "Unspecified" },
+		{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 128, "Loopback" },
+		{ {}, 96, "IPv4-compatible" },
+		{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff }, 96, "IPv4-mapped" },
+		{ { 0x00, 0x64, 0xff, 0x9b }, 96, "Well-known NAT64" },
+		{ { 0x00, 0x64, 0xff, 0x9b, 0x00, 0x01 }, 48, "Local-use NAT64" },
+		// The first 64 bits carry the Teredo server's address, so one /64 is one
+		// server's whole client population.
+		{ { 0x20, 0x01, 0x00, 0x00 }, 32, "Teredo" },
+		{ { 0xfe, 0x80 }, 10, "Link-local" },
+		{ { 0xfe, 0xc0 }, 10, "Deprecated site-local" },
+		{ { 0xff }, 8, "Multicast" }
+	};
+	if (!address.IsIPv6()) {
+		return false;
+	}
+	for (const auto &prefix : kSharedPrefixes) {
+		if (NetworkAddressPolicy::MatchesPrefix(address.GetOctets(), prefix)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+inline CNetworkAddress RateLimitScope(const CNetworkAddress &address)
+{
+	const CNetworkAddress unmapped = address.Unmapped();
+	if (!unmapped.IsIPv6()) {
+		// IPv4, or absent. Either way this is already the scope.
+		return unmapped;
+	}
+	if (!AggregatesAtDelegatedPrefix(unmapped)) {
+		return unmapped;
+	}
+	return unmapped.TruncatedToPrefix(kIPv6RateLimitPrefixBits);
+}
+
+/**
+ * Contact admission supports every present, non-unspecified address family. Absence retains legacy
+ * LowID/server-ID handling; it is not fabricated IPv4 zero.
+ */
+inline bool CanCheckContactAddress(const CNetworkAddress &address) noexcept
+{
+	return address.IsAbsent() || (address.IsPresent() && !IndexKey(address).IsUnspecified());
+}
+
+/**
+ * The address an outbound contact is filtered and ban-checked at, from the canonical user
+ * address. A HighID peer not yet greeted is reached at its connect address. Absent means no check
+ * can run yet (LowID, reached by callback), and the contact must not be treated as filtered.
+ */
+inline CNetworkAddress ContactCheckAddress(const CNetworkAddress &userAddress,
+	const CNetworkAddress &connectAddress,
+	bool hasLowID,
+	std::uint32_t userIDNetworkOrder) noexcept
+{
+	if (userAddress.IsPresent() || hasLowID) {
+		return userAddress;
+	}
+	if (connectAddress.IsPresent()) {
+		return connectAddress;
+	}
+	return CNetworkAddress::FromIPv4NetworkOrderOrAbsent(userIDNetworkOrder);
+}
+
+/** Callback wire formats remain IPv4-only, independently of contact security support. */
+inline bool CanRequestCallback(const CNetworkAddress &address) noexcept
+{
+	return HasEd2kWireForm(address);
+}
+
+/** An unconnected socket can only be opened when the contact has a legacy IPv4 form. */
+inline bool CanOpenConnection(const CNetworkAddress &address, bool socketConnected) noexcept
+{
+	return socketConnected || HasEd2kWireForm(address);
+}
+
+/** TCP admission and security keying answer the same question. */
+inline bool CanAdmitTcpPeer(const CNetworkAddress &address) noexcept
+{
+	return IsSecurityKey(address);
+}
+
+/**
+ * Whether paranoid HELLO validation should reject the claimed address.
+ * Native IPv6 has no 32-bit address to compare, so it is skipped; IPv4 and an absent address
+ * keep the old rule. Today ProcessHelloPacket() already turns an IPv6 peer's HighID claim into
+ * LowID, so this only matters once that rewrite changes.
+ */
+inline bool ParanoidHelloMismatch(
+	const CNetworkAddress &remoteAddress, bool lowId, std::uint32_t claimedIPv4) noexcept
+{
+	return !lowId && !remoteAddress.IsIPv6() && remoteAddress.ToIPv4NetworkOrderOrZero() != claimedIPv4;
+}
+
+/** The current uTP framing remains IPv4-only until its IPv6 wire format is implemented. */
+inline bool CanAdmitUtpPeer(const CNetworkAddress &address) noexcept
+{
+	return HasEd2kWireForm(address);
+}
+
+/** The current QUIC NAT-T ingress narrows every peer to IPv4 before this point is ever reached
+ * (CClientUDPSocket::OnPacketReceived()), so this is the same rule as uTP's for the same reason:
+ * the wire framing has no IPv6 form yet. */
+inline bool CanAdmitQuicPeer(const CNetworkAddress &address) noexcept
+{
+	return HasEd2kWireForm(address);
+}
+
+/** Production callback throttle seam; the exact three-minute boundary remains allowed. */
+inline bool IsCallbackRequestThrottled(
+	const CNetworkAddress &address, const CNetworkAddress &previous, std::uint64_t elapsed) noexcept
+{
+	return IsSecurityKey(address) && IsSecurityKey(previous) &&
+	       RateLimitScope(address) == RateLimitScope(previous) && elapsed < kCallbackRequestThrottleMs;
+}
+
+/**
+ * Whether this address alone establishes that the peer accepts inbound connections.
+ *
+ * Answers only for native IPv6, and only for globally routable addresses.
+ *
+ * LowID is an IPv4 concept: it is inferred from the ed2k ID a server issued, and it means "behind
+ * something that will not accept an inbound connection". An IPv6 peer has no ed2k ID, so the ID
+ * carries no information about it -- and a peer whose ID field is zero would otherwise be read as
+ * firewalled and sent down the callback path, which for an IPv6 peer cannot work: the callback goes
+ * through an ed2k server or a Kad buddy, both of which speak 32-bit addresses.
+ *
+ * A link-local, unique-local, loopback or unspecified address proves nothing -- aMule cannot dial
+ * it from here -- so those keep the existing rule rather than overriding it.
+ */
+inline bool IsDirectlyReachable(const CNetworkAddress &address) noexcept
+{
+	return address.IsGloballyRoutableIPv6();
+}
+
+/**
+ * Whether an address arriving in a wire tag may be kept as a peer's identity.
+ *
+ * A tag carries sixteen bytes and no scope id; the same peer seen from a socket carries one. So a
+ * link-local peer is fe80::1 here and fe80::1%3 there -- two identities for one peer, with nothing
+ * at this edge able to reconcile them. Dropping the scope from IndexKey() is not the alternative:
+ * fe80::1%3 and fe80::1%9 are different peers on different interfaces, and merging them would be
+ * worse than splitting one.
+ *
+ * Global routability answers it: loopback, NAT64 and the unspecified address cannot name a peer
+ * across hosts either. Unique-local is the one excluded on the other ground -- a ULA is globally
+ * unique by construction and names a peer fine, but nothing here can dial one, and whether the
+ * dual-stack change serves site-local peers is a decision for it. Absence is honest until then.
+ *
+ * Same body as IsDirectlyReachable() above by choice rather than coincidence: this adopts the
+ * stricter of the two rules. Loosening one is not a reason to loosen the other.
+ */
+inline bool IsUsableTagIdentity(const CNetworkAddress &address) noexcept
+{
+	return address.IsGloballyRoutableIPv6();
+}
+
+/**
+ * Decode eMuleAI's OP_CHANGE_CLIENT_IP payload.
+ *
+ * The opcode carries exactly sixteen IPv6 octets. A peer may gain IPv6 after its hello, so this
+ * can be its first IPv6 announcement. Returning absence on every invalid form lets the caller
+ * leave the retained advertised address untouched; it must not turn a malformed update into an
+ * IPv4 identity or a new peer record.
+ */
+inline CNetworkAddress DecodeChangeClientIPv6(const std::uint8_t *bytes, std::size_t size) noexcept
+{
+	if (bytes == nullptr || size != CNetworkAddress::OCTET_COUNT) {
+		return CNetworkAddress::Absent();
+	}
+	const CNetworkAddress address = CNetworkAddress::FromIPv6Bytes(bytes);
+	return IsUsableTagIdentity(address) ? address : CNetworkAddress::Absent();
+}
+
+/**
+ * The source address for an outbound IPv6 connection to @a target, or absence for the system's
+ * choice.
+ *
+ * The system prefers a temporary address (RFC 6724 rule 7), so while we advertise a stable one a
+ * peer would see our hello claim one address and the socket another, which expires within a day.
+ * Leaving from the advertised address keeps the two the same. With nothing advertised the temporary
+ * address keeps its privacy role, and a peer that is not global is reached in another scope.
+ */
+inline CNetworkAddress OutboundIPv6Source(
+	const CNetworkAddress &advertised, const CNetworkAddress &target) noexcept
+{
+	if (!advertised.IsGloballyRoutableIPv6() || !target.IsGloballyRoutableIPv6()) {
+		return CNetworkAddress::Absent();
+	}
+	return advertised;
+}
+
+/**
+ * Whether @a other, the address a second connection carrying a known user hash came from, belongs to
+ * the host already known at @a known: the IPv6 it advertised, or another address in the /64 of a
+ * native IPv6 identity or of that advertised IPv6. Windows dials out from a temporary address that
+ * differs from the stable one the peer advertises and from any earlier temporary one, so a connection
+ * overlapping ours can carry a correct hash from such an address; that is not a forged hash. The
+ * advertised /64 matters for a peer known by IPv4 (#1872), whose identity has no /64 to compare.
+ */
+inline bool IsSameHostAddress(const CNetworkAddress &known,
+	const CNetworkAddress &other,
+	const CNetworkAddress &advertisedIPv6) noexcept
+{
+	if (known.IsAbsent() || other.IsAbsent()) {
+		return false;
+	}
+	if (other == known || (advertisedIPv6.IsPresent() && other == advertisedIPv6)) {
+		return true;
+	}
+	const auto sameNative64 = [](const CNetworkAddress &a, const CNetworkAddress &b) {
+		const auto isNativeIPv6 = [](const CNetworkAddress &address) {
+			return address.IsIPv6() && !address.IsIPv4Mapped();
+		};
+		return isNativeIPv6(a) && isNativeIPv6(b) &&
+		       a.TruncatedToPrefix(64) == b.TruncatedToPrefix(64);
+	};
+	return sameNative64(known, other) || sameNative64(advertisedIPv6, other);
+}
+
+} // namespace PeerAddressing
+
+#endif // PEERADDRESSING_H
+// File_checked_for_headers

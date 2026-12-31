@@ -3,7 +3,7 @@
 //
 // Copyright (c) 2004-2011 shakraw ( shakraw@users.sourceforge.net )
 // Copyright (c) 2003-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -24,25 +24,21 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
-#include "config.h"		// For VERSION and ENABLE_NLS
+#include "config.h" // For VERSION and ENABLE_NLS
 
 #include <wx/stdpaths.h>
 
 #ifdef __WXMAC__
-	#include <CoreFoundation/CFBundle.h> // Do_not_auto_remove
-	#include <ApplicationServices/ApplicationServices.h> // Do_not_auto_remove
-	#include <wx/osx/core/cfstring.h>  // Do_not_auto_remove
+#include <CoreFoundation/CFBundle.h>                 // Do_not_auto_remove
+#include <ApplicationServices/ApplicationServices.h> // Do_not_auto_remove
+#include <wx/osx/core/cfstring.h>                    // Do_not_auto_remove
 #endif
 
-
-#include <ec/cpp/ECFileConfig.h>	// Needed for CECFileConfig
+#include <ec/cpp/ECFileConfig.h> // Needed for CECFileConfig
 #include <common/MD5Sum.h>
-#include <common/Format.h>		// Needed for CFormat
-
+#include <common/Format.h> // Needed for CFormat
 
 #include "WebServer.h"
-
 
 #include <wx/apptrait.h>
 #include <wx/socket.h>
@@ -50,9 +46,8 @@
 #include <GuiEvents.h>
 
 #ifdef ENABLE_NLS
-#	include <libintl.h>
+#include <libintl.h>
 #endif
-
 
 //-------------------------------------------------------------------
 IMPLEMENT_APP(CamulewebApp)
@@ -66,47 +61,43 @@ wxBEGIN_EVENT_TABLE(CamulewebApp, CaMuleExternalConnector)
 	EVT_TIMER(ID_WATCHDOG_TIMER, CamulewebApp::OnWatchdogTimer)
 wxEND_EVENT_TABLE()
 
-
-
-void CamulewebApp::OnNotifyEvent(CMuleGUIEvent& evt)
+void CamulewebApp::OnNotifyEvent(CMuleGUIEvent &evt)
 {
 	evt.Notify();
 }
 
-void CamulewebApp::OnWatchdogTimer(wxTimerEvent&)
+void CamulewebApp::OnWatchdogTimer(wxTimerEvent &)
 {
-	long now = wxGetLocalTime();
-	long delta = now - m_lastWatchdogTick;
+	const long now = wxGetLocalTime();
+	const long delta = now - m_lastWatchdogTick;
 	m_lastWatchdogTick = now;
 
-	// If more than 30 seconds passed since last tick, the event loop was blocked
+	// Ticks come every 10 seconds, unless the event loop was blocked.
 	if (delta > 30) {
 		Show(CFormat("WARNING [watchdog]: Event loop was blocked for %ld seconds! "
-			"(active_requests=%d) Web UI may have been unresponsive.\n")
-			% delta % m_activeRequests);
+			     "(active_requests=%d) Web UI may have been unresponsive.\n") %
+			delta % m_activeRequests);
 	}
 }
 
 namespace MuleNotify
 {
-	void HandleNotification(const CMuleNotiferBase& ntf)
-	{
-		if (wxThread::IsMain()) {
-			ntf.Notify();
-		} else {
-			CMuleGUIEvent evt(ntf.Clone());
-			wxQueueEvent(wxTheApp, (evt).Clone());
-		}
-	}
-
-
-	void HandleNotificationAlways(const CMuleNotiferBase& ntf)
-	{
+void HandleNotification(const CMuleNotiferBase &ntf)
+{
+	if (wxThread::IsMain()) {
+		ntf.Notify();
+	} else {
 		CMuleGUIEvent evt(ntf.Clone());
 		wxQueueEvent(wxTheApp, (evt).Clone());
 	}
 }
 
+void HandleNotificationAlways(const CMuleNotiferBase &ntf)
+{
+	CMuleGUIEvent evt(ntf.Clone());
+	wxQueueEvent(wxTheApp, (evt).Clone());
+}
+} // namespace MuleNotify
 
 void CamulewebApp::Post_Shell()
 {
@@ -115,7 +106,6 @@ void CamulewebApp::Post_Shell()
 	delete m_webserver;
 	m_webserver = 0;
 }
-
 
 bool CamulewebApp::OnInit()
 {
@@ -128,12 +118,17 @@ bool CamulewebApp::OnInit()
 
 int CamulewebApp::OnRun()
 {
+	// Deprecation notice, printed once at startup and honouring --quiet. amuleweb is not being
+	// removed yet -- this only warns operators that it may go away in a future release so they
+	// can plan a move to amuleapi. Kept as a plain untranslated operator-facing string, to
+	// avoid churning every po catalogue for a transitional warning.
+	Show(wxT("\nNOTE: amuleweb is deprecated and may be removed in aMule 3.2 or later.\n"
+		 "      Consider migrating to amuleapi (the REST/SSE API). See amuleweb(1).\n\n"));
 	ConnectAndRun("aMuleweb", VERSION);
 	return 0;
 }
 
-
-bool CamulewebApp::CheckDirForTemplate(wxString& dir, const wxString& tmpl)
+bool CamulewebApp::CheckDirForTemplate(wxString &dir, const wxString &tmpl)
 {
 	DebugShow("checking for directory '" + dir + "'...");
 	if (wxFileName::DirExists(dir)) {
@@ -161,8 +156,7 @@ bool CamulewebApp::CheckDirForTemplate(wxString& dir, const wxString& tmpl)
 	return false;
 }
 
-
-bool CamulewebApp::GetTemplateDir(const wxString& templateName, wxString& templateDir)
+bool CamulewebApp::GetTemplateDir(const wxString &templateName, wxString &templateDir)
 {
 	wxString dir;
 	m_localTemplate = false;
@@ -171,13 +165,11 @@ bool CamulewebApp::GetTemplateDir(const wxString& templateName, wxString& templa
 
 #ifdef __WXMAC__
 	// This magic string is the bundle identifier in aMule.app's Info.plist
-	CFArrayRef amuleBundleUrls = LSCopyApplicationURLsForBundleIdentifier(
-		CFSTR("org.amule.aMule"), NULL);
+	CFArrayRef amuleBundleUrls = LSCopyApplicationURLsForBundleIdentifier(CFSTR("org.amule.aMule"), NULL);
 	CFURLRef amuleBundleUrl = NULL;
 	if (amuleBundleUrls) {
 		if (CFArrayGetCount(amuleBundleUrls) > 0) {
-			amuleBundleUrl = (CFURLRef)CFRetain(
-				CFArrayGetValueAtIndex(amuleBundleUrls, 0));
+			amuleBundleUrl = (CFURLRef)CFRetain(CFArrayGetValueAtIndex(amuleBundleUrls, 0));
 		}
 		CFRelease(amuleBundleUrls);
 	}
@@ -185,20 +177,15 @@ bool CamulewebApp::GetTemplateDir(const wxString& templateName, wxString& templa
 		CFBundleRef amuleBundle = CFBundleCreate(NULL, amuleBundleUrl);
 		CFRelease(amuleBundleUrl);
 		if (amuleBundle) {
-			CFURLRef webserverDirUrl = CFBundleCopyResourceURL(
-				amuleBundle,
-				CFSTR("webserver"),
-				NULL, NULL);
+			CFURLRef webserverDirUrl =
+				CFBundleCopyResourceURL(amuleBundle, CFSTR("webserver"), NULL, NULL);
 			CFRelease(amuleBundle);
 			if (webserverDirUrl) {
-				CFURLRef absoluteURL =
-					CFURLCopyAbsoluteURL(webserverDirUrl);
+				CFURLRef absoluteURL = CFURLCopyAbsoluteURL(webserverDirUrl);
 				CFRelease(webserverDirUrl);
 				if (absoluteURL) {
 					CFStringRef pathString =
-						CFURLCopyFileSystemPath(
-							absoluteURL,
-							kCFURLPOSIXPathStyle);
+						CFURLCopyFileSystemPath(absoluteURL, kCFURLPOSIXPathStyle);
 					CFRelease(absoluteURL);
 
 					dir = wxCFStringRef(pathString).AsString();
@@ -227,8 +214,15 @@ bool CamulewebApp::GetTemplateDir(const wxString& templateName, wxString& templa
 	}
 #endif
 
-	dir = wxStandardPaths::Get().GetResourcesDir();	// Returns 'aMule' when we use 'amule' elsewhere
-#if !defined(__WINDOWS__) && !defined(__WXMAC__)
+	dir = wxStandardPaths::Get().GetResourcesDir(); // Returns 'aMule' when we use 'amule' elsewhere
+#if defined(__WINDOWS__)
+	// The Windows portable / installed layout puts amule.exe and amuleweb.exe in bin\ and
+	// installable data in ..\share\amule\. wxStandardPaths returns the exe directory there, so
+	// relocate up one level and into the FHS-style share/amule/ tree the installer populates --
+	// the same adjustment Preferences.cpp makes for the skins lookup (#783, #828).
+	dir = JoinPaths(JoinPaths(dir, ".."), "share");
+	dir = JoinPaths(dir, "amule");
+#elif !defined(__WXMAC__)
 	dir = dir.BeforeLast(wxFileName::GetPathSeparator());
 	dir = JoinPaths(dir, "amule");
 #endif
@@ -239,93 +233,87 @@ bool CamulewebApp::GetTemplateDir(const wxString& templateName, wxString& templa
 	}
 
 	// template not found. reverting to default
-	const char* const defaultTemplateName = "default";
+	const char *const defaultTemplateName = "default";
 
-	if ( templateName == defaultTemplateName ) {
+	if (templateName == defaultTemplateName) {
 		return false;
 	}
 	Show("Template " + templateName + " not found, reverting to default\n\n");
 	return GetTemplateDir(defaultTemplateName, templateDir);
 }
 
-
-void CamulewebApp::OnInitCmdLine(wxCmdLineParser& amuleweb_parser)
+void CamulewebApp::OnInitCmdLine(wxCmdLineParser &amuleweb_parser)
 {
 	CaMuleExternalConnector::OnInitCmdLine(amuleweb_parser, "amuleweb");
-	amuleweb_parser.AddOption("t", "template",
-		_("Loads template <str>"),
-		wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
+	amuleweb_parser.AddOption(
+		"t", "template", _("Loads template <str>"), wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddOption("s", "server-port",
+	amuleweb_parser.AddOption("s",
+		"server-port",
 		_("Web server HTTP port"),
-		wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL);
+		wxCMD_LINE_VAL_NUMBER,
+		wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("u", "enable-upnp",
+	amuleweb_parser.AddSwitch("u",
+		"enable-upnp",
 		_("Use UPnP port forwarding on web server port"),
 		wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("U", "upnp-port",
-		_("UPnP port"),
-		wxCMD_LINE_PARAM_OPTIONAL);
+	amuleweb_parser.AddOption(
+		"U", "upnp-port", _("UPnP port"), wxCMD_LINE_VAL_NUMBER, wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("z", "enable-gzip",
-		_("Use gzip compression"),
-		wxCMD_LINE_PARAM_OPTIONAL);
+	amuleweb_parser.AddSwitch("z", "enable-gzip", _("Use gzip compression"), wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("Z", "disable-gzip",
-		"Do not use gzip compression",
-		wxCMD_LINE_PARAM_OPTIONAL);
+	amuleweb_parser.AddSwitch(
+		"Z", "disable-gzip", "Do not use gzip compression", wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddOption("A", "admin-pass",
+	amuleweb_parser.AddOption("A",
+		"admin-pass",
 		_("Full access password for web server"),
-		wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
+		wxCMD_LINE_VAL_STRING,
+		wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddOption("G", "guest-pass",
+	amuleweb_parser.AddOption("G",
+		"guest-pass",
 		_("Guest password for web server"),
-		wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
-
-	amuleweb_parser.AddSwitch("a", "allow-guest",
-		_("Allow guest access"),
+		wxCMD_LINE_VAL_STRING,
 		wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("d", "deny-guest",
-		_("Deny guest access"),
-		wxCMD_LINE_PARAM_OPTIONAL);
+	amuleweb_parser.AddSwitch("a", "allow-guest", _("Allow guest access"), wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddSwitch("L", "load-settings",
+	amuleweb_parser.AddSwitch("d", "deny-guest", _("Deny guest access"), wxCMD_LINE_PARAM_OPTIONAL);
+
+	amuleweb_parser.AddSwitch("L",
+		"load-settings",
 		_("Load/save web server settings from/to remote aMule"),
 		wxCMD_LINE_PARAM_OPTIONAL);
 
-	amuleweb_parser.AddOption("", "amule-config-file",
+	amuleweb_parser.AddOption("",
+		"amule-config-file",
 		_("aMule config file path. DO NOT USE DIRECTLY!"),
-		wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
-
-	/*
-	 * In this mode, internal PHP interpreter is activated, and
-	 * amuleweb will forward there requests for .php pages
-	 */
-	amuleweb_parser.AddSwitch("", "no-php",
-		_("Disable PHP interpreter (deprecated)"),
+		wxCMD_LINE_VAL_STRING,
 		wxCMD_LINE_PARAM_OPTIONAL);
 
-	/*
-	 * Reload .php page each time it's requested - don't cache
-	 * compilation results. Used for script development.
-	 */
-	amuleweb_parser.AddSwitch("N", "no-script-cache",
-		_("Recompile PHP pages on each request"),
-		wxCMD_LINE_PARAM_OPTIONAL);
+	/* In this mode the internal PHP interpreter is activated, and amuleweb forwards requests for
+	 * .php pages there. */
+	amuleweb_parser.AddSwitch(
+		"", "no-php", _("Disable PHP interpreter (deprecated)"), wxCMD_LINE_PARAM_OPTIONAL);
+
+	/* Reload the .php page each time it is requested, not caching compilation results. For script
+	 * development. */
+	amuleweb_parser.AddSwitch(
+		"N", "no-script-cache", _("Recompile PHP pages on each request"), wxCMD_LINE_PARAM_OPTIONAL);
 }
 
-
-bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
+bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser &parser)
 {
 	wxString aMuleConfigFile;
 	if (parser.Found("amule-config-file", &aMuleConfigFile)) {
 		aMuleConfigFile = FinalizeFilename(aMuleConfigFile);
 		if (!::wxFileExists(aMuleConfigFile)) {
-			fprintf(stderr, "FATAL ERROR: file '%s' does not exist.\n",
-				(const char*)unicode2char(aMuleConfigFile));
+			fprintf(stderr,
+				"FATAL ERROR: file '%s' does not exist.\n",
+				(const char *)unicode2char(aMuleConfigFile));
 			return false;
 		}
 		CECFileConfig cfg(aMuleConfigFile);
@@ -336,9 +324,16 @@ bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
 		m_KeepQuiet = true;
 		m_LoadSettingsFromAmule = true;
 
+		// m_configDir is normally set by CaMuleExternalConnector::OnCmdLineParsed, which
+		// this early-return branch skips. Left empty, GetTemplateDir looked for "webserver"
+		// relative to the CWD, so the per-user template dir was never found when amuleweb
+		// was spawned by the aMule GUI.
+		m_configDir = wxFileName(aMuleConfigFile).GetPathWithSep();
+
 		if (!(m_TemplateOk = GetTemplateDir(m_TemplateName, m_TemplateDir))) {
 			// no reason to run webserver without a template
-			fprintf(stderr, "FATAL ERROR: Cannot find template: %s\n",
+			fprintf(stderr,
+				"FATAL ERROR: Cannot find template: %s\n",
 				(const char *)unicode2char(m_TemplateName));
 			return false;
 		}
@@ -346,7 +341,7 @@ bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
 	}
 
 	if (CaMuleExternalConnector::OnCmdLineParsed(parser)) {
-		if ( parser.Found("no-php") ) {
+		if (parser.Found("no-php")) {
 			fprintf(stderr, "WARNING: --no-php switch have no effect. Long live PHP\n");
 		}
 
@@ -356,7 +351,8 @@ bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
 		}
 		if (!(m_TemplateOk = GetTemplateDir(m_TemplateName, m_TemplateDir))) {
 			// no reason to run webserver without a template
-			fprintf(stderr, "FATAL ERROR: Cannot find template: %s\n",
+			fprintf(stderr,
+				"FATAL ERROR: Cannot find template: %s\n",
 				(const char *)unicode2char(m_TemplateName));
 			return true;
 		}
@@ -386,14 +382,14 @@ bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
 		}
 
 		wxString tmp;
-		if ( parser.Found("admin-pass", &tmp) ) {
+		if (parser.Found("admin-pass", &tmp)) {
 			if (tmp.IsEmpty()) {
 				m_AdminPass.Clear();
 			} else {
 				m_AdminPass.Decode(MD5Sum(tmp).GetHash());
 			}
 		}
-		if ( parser.Found("guest-pass", &tmp) ) {
+		if (parser.Found("guest-pass", &tmp)) {
 			if (tmp.IsEmpty()) {
 				m_GuestPass.Clear();
 			} else {
@@ -408,15 +404,18 @@ bool CamulewebApp::OnCmdLineParsed(wxCmdLineParser& parser)
 	}
 }
 
-
 const wxString CamulewebApp::GetGreetingTitle()
 {
 	return _("aMule Web Server");
 }
 
-
 void CamulewebApp::Pre_Shell()
 {
+	if (!m_AllowGuest && !m_GuestPass.IsEmpty()) {
+		Show(wxT("NOTE: a guest password is set, but guest access is disabled. Guest logins\n"
+			 "      are refused; use --allow-guest to enable them.\n\n"));
+	}
+
 	// Creating the web server
 	if (m_TemplateOk) {
 		m_webserver = new CScriptWebServer(this, m_TemplateDir);
@@ -425,22 +424,18 @@ void CamulewebApp::Pre_Shell()
 	}
 	m_webserver->StartServer();
 
-	// Start the watchdog timer — fires every 10 seconds to detect event loop stalls
-	m_activeRequests = 0;
 	m_lastWatchdogTick = wxGetLocalTime();
 	m_watchdogTimer.SetOwner(this, ID_WATCHDOG_TIMER);
 	m_watchdogTimer.Start(10000);
 	Show("Watchdog timer started (interval=10s, stall threshold=30s)\n");
 }
 
-
 void CamulewebApp::TextShell(const wxString &)
 {
 	wxApp::OnRun();
 }
 
-
-void CamulewebApp::LoadAmuleConfig(CECFileConfig& cfg)
+void CamulewebApp::LoadAmuleConfig(CECFileConfig &cfg)
 {
 	CaMuleExternalConnector::LoadAmuleConfig(cfg);
 	m_UseGzip = (cfg.Read("/WebServer/UseGzip", 0l) == 1l);
@@ -448,58 +443,78 @@ void CamulewebApp::LoadAmuleConfig(CECFileConfig& cfg)
 	cfg.ReadHash("/WebServer/Password", &m_AdminPass);
 	cfg.ReadHash("/WebServer/PasswordLow", &m_GuestPass);
 	m_WebserverPort = cfg.Read("/WebServer/Port", 4711l);
-	m_UPnPWebServerEnabled =
-		(cfg.Read("/Webserver/UPnPWebServerEnabled", 0l) == 1l);
-	m_UPnPTCPPort = cfg.Read("/WebServer/UPnPTCPPort", 50001l);
+	m_UPnPWebServerEnabled = (cfg.Read("/WebServer/UPnPWebServerEnabled", 0l) == 1l);
+	// aMule saves the port as WebUPnPTCPPort; UPnPTCPPort covers an amule.conf edited by hand.
+	m_UPnPTCPPort = static_cast<int>(
+		cfg.Read("/WebServer/WebUPnPTCPPort", cfg.Read("/WebServer/UPnPTCPPort", 50001l)));
 	m_PageRefresh = cfg.Read("/WebServer/PageRefreshTime", 120l);
 	m_TemplateName = cfg.Read("/WebServer/Template", "default");
 }
-
 
 void CamulewebApp::LoadConfigFile()
 {
 	CaMuleExternalConnector::LoadConfigFile();
 	if (m_configFile) {
-		wxString tmp;
-		m_WebserverPort = m_configFile->Read("/Webserver/Port", 4711l);
-		m_configFile->Read("/Webserver/UPnPWebServerEnabled",
-			&m_UPnPWebServerEnabled, false);
+		// amuleweb historically wrote most keys under [Webserver], lowercase 's', but
+		// UPnPTCPPort under [WebServer] -- an old typo. amule.conf consistently uses
+		// [WebServer], so that is the canonical spelling here too. wxFileConfig group names
+		// are case-insensitive (verified in #822 on Linux, and confirmed by the pre-PR INI
+		// shape, where /WebServer and /Webserver writes always merged into one section), so
+		// reading `/WebServer/<key>` finds entries written by older builds under
+		// `/Webserver/<key>` and no fallback path is needed. Reading `/Webserver/<key>`
+		// directly *would* register the lowercase section name in wxFileConfig's internal
+		// map and lock the section's case in the output file to lowercase -- the bug
+		// @ngosang flagged on the #822 packaging build. Stick to /WebServer/ everywhere
+		// here (#818).
+		m_WebserverPort = m_configFile->Read("/WebServer/Port", 4711l);
+		m_configFile->Read("/WebServer/UPnPWebServerEnabled", &m_UPnPWebServerEnabled, false);
 		m_UPnPTCPPort = m_configFile->Read("/WebServer/UPnPTCPPort", 50001l);
-		m_TemplateName = m_configFile->Read("/Webserver/Template", "");
-		m_configFile->Read("/Webserver/UseGzip", &m_UseGzip, false);
-		m_configFile->Read("/Webserver/AllowGuest", &m_AllowGuest, false);
-		m_configFile->ReadHash("/Webserver/AdminPassword", &m_AdminPass);
-		m_configFile->ReadHash("/Webserver/GuestPassword", &m_GuestPass);
-		m_PageRefresh = m_configFile->Read("/Webserver/PageRefreshTime", 120l);
+		m_TemplateName = m_configFile->Read("/WebServer/Template", "");
+		m_configFile->Read("/WebServer/UseGzip", &m_UseGzip, false);
+		m_configFile->Read("/WebServer/AllowGuest", &m_AllowGuest, false);
+		m_configFile->ReadHash("/WebServer/AdminPassword", &m_AdminPass);
+		m_configFile->ReadHash("/WebServer/GuestPassword", &m_GuestPass);
+		m_PageRefresh = m_configFile->Read("/WebServer/PageRefreshTime", 120l);
 	}
 }
-
 
 void CamulewebApp::SaveConfigFile()
 {
 	CaMuleExternalConnector::SaveConfigFile();
 	if (m_configFile) {
-		m_configFile->Write("/Webserver/Port", m_WebserverPort);
-		m_configFile->Write("/Webserver/UPnPWebServerEnabled",
-			m_UPnPWebServerEnabled);
+		m_configFile->Write("/WebServer/Port", m_WebserverPort);
+		m_configFile->Write("/WebServer/UPnPWebServerEnabled", m_UPnPWebServerEnabled);
 		m_configFile->Write("/WebServer/UPnPTCPPort", m_UPnPTCPPort);
-		m_configFile->Write("/Webserver/Template", m_TemplateName);
-		m_configFile->Write("/Webserver/UseGzip", m_UseGzip);
-		m_configFile->Write("/Webserver/AllowGuest", m_AllowGuest);
-		m_configFile->WriteHash("/Webserver/AdminPassword", m_AdminPass);
-		m_configFile->WriteHash("/Webserver/GuestPassword", m_GuestPass);
+		m_configFile->Write("/WebServer/Template", m_TemplateName);
+		m_configFile->Write("/WebServer/UseGzip", m_UseGzip);
+		m_configFile->Write("/WebServer/AllowGuest", m_AllowGuest);
+		m_configFile->WriteHash("/WebServer/AdminPassword", m_AdminPass);
+		m_configFile->WriteHash("/WebServer/GuestPassword", m_GuestPass);
+		// PageRefreshTime was previously read but never written, so any value the user set
+		// in remote.conf was effectively reset to the default on the next launch. Persist
+		// it now.
+		m_configFile->Write("/WebServer/PageRefreshTime", m_PageRefresh);
+
+		// No DeleteGroup("/Webserver") needed: wxFileConfig group names are case-
+		// insensitive, so /Webserver/foo and /WebServer/foo are the same entry. A prior
+		// attempt added the DeleteGroup to migrate the section's case in the INI file, but
+		// case-insensitivity meant it actually wiped the just-written [WebServer] keys --
+		// confirmed via --write-config on amule-dev-vm, where the section vanished
+		// entirely. The HasEntry/fallback path in LoadConfigFile above is dead code on
+		// Linux for the same reason, but is kept as a defensive no-op for any future wx
+		// port that breaks the assumption.
 	}
 }
 
-
 #ifdef ENABLE_NLS
-static inline bool CheckDirForMessageCatalog(const wxString& dir, const wxString& lang, const wxString& domain)
+static inline bool CheckDirForMessageCatalog(
+	const wxString &dir, const wxString &lang, const wxString &domain)
 {
-	return wxFileName::FileExists(JoinPaths(dir, JoinPaths(lang, JoinPaths("LC_MESSAGES", domain + ".mo"))));
+	return wxFileName::FileExists(
+		JoinPaths(dir, JoinPaths(lang, JoinPaths("LC_MESSAGES", domain + ".mo"))));
 }
 
-
-static inline bool DirHasMessageCatalog(const wxString& dir, const wxString& lang, const wxString& domain)
+static inline bool DirHasMessageCatalog(const wxString &dir, const wxString &lang, const wxString &domain)
 {
 	if (!CheckDirForMessageCatalog(dir, lang, domain)) {
 		wxString lingua = lang.BeforeFirst('.').BeforeFirst('@');
@@ -520,8 +535,7 @@ static inline bool DirHasMessageCatalog(const wxString& dir, const wxString& lan
 }
 #endif
 
-
-wxString CamulewebApp::SetLocale(const wxString& language)
+wxString CamulewebApp::SetLocale(const wxString &language)
 {
 	wxString lang = CaMuleExternalConnector::SetLocale(language); // will call setlocale() for us
 
@@ -538,7 +552,8 @@ wxString CamulewebApp::SetLocale(const wxString& language)
 		// First look in ~/.aMule/webserver/<template>, but only if a local template was used
 		wxString dir;
 		if (m_localTemplate) {
-			dir = JoinPaths(JoinPaths(JoinPaths(m_configDir, "webserver"), m_TemplateName), "locale");
+			dir = JoinPaths(
+				JoinPaths(JoinPaths(m_configDir, "webserver"), m_TemplateName), "locale");
 			DebugShow("looking for message catalogs in " + dir + "... ");
 		}
 		if (!m_localTemplate || !DirHasMessageCatalog(dir, lang, domain)) {
@@ -549,7 +564,9 @@ wxString CamulewebApp::SetLocale(const wxString& language)
 			// on Mac, the bundle may be tried, too
 			dir = wxStandardPaths::Get().GetDataDir();
 #elif defined(__UNIX__)
-			dir = JoinPaths(static_cast<wxStandardPaths&>(wxStandardPaths::Get()).GetInstallPrefix(), JoinPaths("share", "locale"));
+			dir = JoinPaths(
+				static_cast<wxStandardPaths &>(wxStandardPaths::Get()).GetInstallPrefix(),
+				JoinPaths("share", "locale"));
 #endif
 			DebugShow("looking for message catalogs in " + dir + "... ");
 			if (!DirHasMessageCatalog(dir, lang, domain)) {
@@ -561,7 +578,8 @@ wxString CamulewebApp::SetLocale(const wxString& language)
 		} else {
 			DebugShow("yes\n");
 		}
-		// If we found something, then use it otherwise it may still be present at the system default location
+		// If we found something, then use it otherwise it may still be present at the system default
+		// location
 		if (!dir.IsEmpty()) {
 			Unicode2CharBuf buffer = unicode2char(dir);
 			const char *c_dir = (const char *)buffer;

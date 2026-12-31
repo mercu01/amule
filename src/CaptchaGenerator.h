@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,25 +26,26 @@
 #ifndef CAPTCHAGENERATOR_H
 #define CAPTCHAGENERATOR_H
 
-#include <wx/image.h>
+#include <vector>
+#include <wx/string.h>
 #include <wx/mstream.h>
 #include "Types.h"
 
-class wxImage;
+// Keep the existing case-insensitive suffix reply handling and accept visual equivalents.
+bool MatchesChatCaptchaAnswer(const wxString &challenge, const wxString &answer);
 
 class CCaptchaGenerator
 {
 public:
 	CCaptchaGenerator(uint32 nLetterCount = 4);
 
-	void		ReGenerateCaptcha(uint32 nLetterCount = 4);
-	wxString	GetCaptchaText() const				{ return m_strCaptchaText; }
-	bool		WriteCaptchaImage(wxMemoryOutputStream& file);
-
+	void ReGenerateCaptcha(uint32 nLetterCount = 4);
+	wxString GetCaptchaText() const { return m_strCaptchaText; }
+	bool WriteCaptchaImage(wxMemoryOutputStream &file);
 
 private:
-	wxImage		m_pimgCaptcha;
-	wxString	m_strCaptchaText;
+	std::vector<unsigned char> m_image;
+	wxString m_strCaptchaText;
 };
 
 #endif

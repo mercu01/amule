@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2011 Dévai Tamás ( gonosztopi@amule.org )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -23,4 +23,12 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
+// Intentional single-translation-unit include of the Asio implementation.
+// NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "LibSocketAsio.cpp"
+
+std::unique_ptr<IStreamTransport> CLibSocket::DetachTransport()
+{
+	m_transportReadEventPending.store(false, std::memory_order_release);
+	return std::move(m_transport);
+}

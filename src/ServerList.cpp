@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -25,7 +25,10 @@
 
 #include <wx/wx.h>
 
-#include "ServerList.h"			// Interface declarations.
+#include "DownloadUrl.h" // Needed for DownloadUrlForLog
+
+#include "ServerList.h" // Interface declarations.
+#include "ServerListSources.h"
 
 #include <protocol/Protocols.h>
 #include <protocol/ed2k/Constants.h>
@@ -34,56 +37,60 @@
 
 #include <wx/txtstrm.h>
 #include <wx/wfstream.h>
-#include <wx/url.h>			// Needed for wxURL
+#include <wx/uri.h> // Needed for wxURI
 #include <wx/tokenzr.h>
 
-#include "DownloadQueue.h"		// Needed for CDownloadQueue
-#include "ServerConnect.h"		// Needed for CServerConnect
-#include "Server.h"			// Needed for CServer and SRV_PR_*
-#include "OtherStructs.h"		// Needed for ServerMet_Struct
-#include "CFile.h"			// Needed for CFile
-#include "HTTPDownload.h"		// Needed for HTTPThread
-#include "Preferences.h"		// Needed for thePrefs
-#include "amule.h"			// Needed for theApp
-#include "Statistics.h"			// Needed for theStats
-#include "Packet.h"			// Needed for CPacket
+#include "DownloadQueue.h" // Needed for CDownloadQueue
+#include "ServerConnect.h" // Needed for CServerConnect
+#include "Server.h"        // Needed for CServer and SRV_PR_*
+#include "ServerMet.h"     // Needed for ReadServerMetRecords
+#include "OtherStructs.h"  // Needed for ServerMet_Struct
+#include "CFile.h"         // Needed for CFile
+#include "MemFile.h"       // Needed for CMemFile
+#include "HTTPDownload.h"  // Needed for HTTPThread
+#include "Preferences.h"   // Needed for thePrefs
+#include "amule.h"         // Needed for theApp
+#include "Statistics.h"    // Needed for theStats
+#include "Packet.h"        // Needed for CPacket
 #include "Logger.h"
 #include "ScopedPtr.h"
+#include "RandomFunctions.h" // Needed for GetRandomUint32
 #include <common/Format.h>
 #include "IPFilter.h"
-#include <common/FileFunctions.h>	// Needed for UnpackArchive
-#include <common/TextFile.h>	// Needed for CTextFile
+#include <common/FileFunctions.h> // Needed for UnpackArchive
+#include <common/TextFile.h>      // Needed for CTextFile
 
 CServerList::CServerList()
 {
 	m_serverpos = m_servers.end();
 	m_statserverpos = m_servers.end();
-	m_nLastED2KServerLinkCheck = ::GetTickCount();
 	m_initialized = false;
 }
 
-
 bool CServerList::Init()
 {
-	// Load Metfile
 	bool bRes = LoadServerMet(CPath(thePrefs::GetConfigDir() + "server.met"));
 
 	// insert static servers from textfile
 	m_staticServersConfig = thePrefs::GetConfigDir() + "staticservers.dat";
 	LoadStaticServers();
 
-	// Send the auto-update of server.met via HTTPThread requests
-	current_url_index = 0;
-	if ( thePrefs::AutoServerlist()) {
-		AutoUpdate();
-	}
+	// The HTTP auto-update of server.met used to be kicked from here, but that fires the
+	// libcurl request before the heavy local I/O (partfile load + shared-file scan): the
+	// wxWebSession worker then competes with the saturated main thread, the curl state machine
+	// advances less, and DNS can time out on slower setups. The kick now lives in
+	// CamuleApp::OnInit() after sharedfiles->Reload() finishes (#714).
 
 	m_initialized = true;
 	return bRes;
 }
 
+void CServerList::StartAutoUpdate()
+{
+	UpdateServerMetFromURL(wxEmptyString, false, true);
+}
 
-bool CServerList::LoadServerMet(const CPath& path)
+bool CServerList::LoadServerMet(const CPath &path, bool allowPartial)
 {
 	AddLogLineN(CFormat(_("Loading server.met file: %s")) % path);
 
@@ -94,150 +101,153 @@ bool CServerList::LoadServerMet(const CPath& path)
 		return false;
 	}
 
-	// Try to unpack the file, might be an archive
-	const char* mets[] = { "server.met", NULL };
+	const char *mets[] = { "server.met", NULL };
 	// Try to unpack the file, might be an archive
 	if (UnpackArchive(path, mets).second != EFT_Met) {
-		AddLogLineC(CFormat(_("Failed to load server.met file '%s', unknown format encountered.")) % path);
+		AddLogLineC(CFormat(_("Failed to load server.met file '%s', unknown format encountered.")) %
+			    path);
 		return false;
 	}
 
 	CFile servermet(path, CFile::read);
-	if ( !servermet.IsOpened() ){
-		AddLogLineN(_("Failed to open server.met!") );
+	if (!servermet.IsOpened()) {
+		AddLogLineN(_("Failed to open server.met!"));
 		return false;
 	}
 
-
+	std::vector<ServerMetRecord> records;
+	bool readAll = false;
 	try {
-		Notify_ServerFreeze();
-
 		uint8_t version = servermet.ReadUInt8();
 
 		if (version != 0xE0 && version != MET_HEADER) {
-			AddLogLineC(CFormat(_("Server.met file corrupt, found invalid versiontag: 0x%x, size %i")) % version % sizeof(version));
-			Notify_ServerThaw();
+			AddLogLineC(
+				CFormat(_(
+					"Server.met file corrupt, found invalid versiontag: 0x%x, size %i")) %
+				version % sizeof(version));
 			return false;
 		}
 
-		uint32 fservercount = servermet.ReadUInt32();
-
-		ServerMet_Struct sbuffer;
-		uint32 iAddCount = 0;
-
-		for ( uint32 j = 0; j < fservercount; ++j ) {
-			sbuffer.ip		= servermet.ReadUInt32();
-			sbuffer.port		= servermet.ReadUInt16();
-			sbuffer.tagcount	= servermet.ReadUInt32();
-
-			CServer* newserver = new CServer(&sbuffer);
-
-			// Load tags
-			for ( uint32 i = 0; i < sbuffer.tagcount; ++i ) {
-				newserver->AddTagFromFile(&servermet);
-			}
-
-			// Server priorities are not in sorted order
-			// High = 1, Low = 2, Normal = 0, so we have to check
-			// in a less logical fashion.
-			int priority = newserver->GetPreferences();
-			if (priority < SRV_PR_MIN || priority > SRV_PR_MAX) {
-				newserver->SetPreference(SRV_PR_NORMAL);
-			}
-
-			// set listname for server
-			if ( newserver->GetListName().IsEmpty() ) {
-				newserver->SetListName("Server " +newserver->GetAddress());
-			}
-
-
-			if ( !theApp->AddServer(newserver) ) {
-				CServer* update = GetServerByAddress(newserver->GetAddress(), newserver->GetPort());
-				if(update) {
-					update->SetListName( newserver->GetListName());
-					if(!newserver->GetDescription().IsEmpty()) {
-						update->SetDescription( newserver->GetDescription());
-					}
-					Notify_ServerRefresh(update);
-				}
-				delete newserver;
-			} else {
-				++iAddCount;
-			}
-
+		if (ReadServerMetRecords(servermet, records)) {
+			AddDebugLogLineN(
+				logServer, "server.met has the tag counts older aMule versions wrote");
 		}
-
-		Notify_ServerThaw();
-
-		// cppcheck-suppress duplicateBranch
-		if (!merge) {
-			AddLogLineC(CFormat(wxPLURAL("%i server in server.met found", "%i servers in server.met found", fservercount)) % fservercount);
-		} else {
-			AddLogLineC(CFormat(wxPLURAL("%d server added", "%d servers added", iAddCount)) % iAddCount);
-		}
-	} catch (const CInvalidPacket& err) {
+		readAll = true;
+	} catch (const CInvalidPacket &err) {
 		AddLogLineC(_("Error: the file 'server.met' is corrupted: ") + err.what());
-		Notify_ServerThaw();
-		return false;
-	} catch (const CSafeIOException& err) {
+	} catch (const CSafeIOException &err) {
 		AddLogLineC(_("IO error while reading 'server.met': ") + err.what());
-		Notify_ServerThaw();
+	}
+
+	if (!readAll && !allowPartial) {
 		return false;
+	}
+
+	// Startup can still salvage servers from a damaged local file.
+	Notify_ServerFreeze();
+	uint32 iAddCount = 0;
+	for (const ServerMetRecord &record : records) {
+		ServerMet_Struct sbuffer;
+		sbuffer.ip = record.ip;
+		sbuffer.port = record.port;
+		sbuffer.tagcount = static_cast<uint32>(record.tags.size());
+
+		CServer *newserver = new CServer(&sbuffer);
+
+		for (const CTag &tag : record.tags) {
+			try {
+				newserver->AddTagFromFile(tag);
+			} catch (const CInvalidPacket &err) {
+				// A known tag with a value of the wrong type.
+				AddDebugLogLineN(logServer, "Skipping server.met tag: " + err.what());
+			}
+		}
+
+		// Server priorities are not in sorted order -- High = 1, Low = 2, Normal = 0 -- so the
+		// check reads less logically than it might.
+		const int priority = static_cast<int>(newserver->GetPreferences());
+		if (priority < SRV_PR_MIN || priority > SRV_PR_MAX) {
+			newserver->SetPreference(SRV_PR_NORMAL);
+		}
+
+		if (newserver->GetListName().IsEmpty()) {
+			newserver->SetListName("Server " + newserver->GetAddress());
+		}
+
+		if (!theApp->AddServer(newserver)) {
+			CServer *update = GetServerByAddress(newserver->GetAddress(), newserver->GetPort());
+			if (update) {
+				update->SetListName(newserver->GetListName());
+				if (!newserver->GetDescription().IsEmpty()) {
+					update->SetDescription(newserver->GetDescription());
+				}
+				Notify_ServerRefresh(update);
+			}
+			delete newserver;
+		} else {
+			++iAddCount;
+		}
+	}
+	Notify_ServerThaw();
+
+	if (!readAll) {
+		return false;
+	}
+
+	const uint32 found = static_cast<uint32>(records.size());
+	// cppcheck-suppress duplicateBranch
+	if (!merge) {
+		AddLogLineC(
+			CFormat(wxPLURAL(
+				"%i server in server.met found", "%i servers in server.met found", found)) %
+			found);
+	} else {
+		AddLogLineC(CFormat(wxPLURAL("%d server added", "%d servers added", iAddCount)) % iAddCount);
 	}
 
 	return true;
 }
 
-
-bool CServerList::AddServer(CServer* in_server, bool fromUser)
+bool CServerList::AddServer(CServer *in_server, bool fromUser)
 {
-	if ( !in_server->GetPort() ) {
-		if ( fromUser ) {
-			AddLogLineC(CFormat( _("Server not added: [%s:%d] does not specify a valid port.") )
-					% in_server->GetAddress()
-					% in_server->GetPort()
-			);
+	if (!in_server->GetPort()) {
+		if (fromUser) {
+			AddLogLineC(CFormat(_("Server not added: [%s:%d] does not specify a valid port.")) %
+				    in_server->GetAddress() % in_server->GetPort());
 		}
 
 		return false;
-	} else if (
-				!in_server->HasDynIP() &&
-				(
-					!IsGoodIP( in_server->GetIP(), thePrefs::FilterLanIPs() ) ||
-					(	// don't test for filtered while ipfilter is still loading,
-						// it will be filtered when filter loading is finished
-						theApp->ipfilter->IsReady()
-						&& theApp->ipfilter->IsFiltered(in_server->GetIP(), true))
-				)
-	          ) {
-		if ( fromUser ) {
-			AddLogLineC(CFormat( _("Server not added: The IP of [%s:%d] is filtered or invalid.") )
-					% in_server->GetAddress()
-					% in_server->GetPort()
-			);
+	} else if (!in_server->HasDynIP() &&
+		   (!IsGoodIP(in_server->GetIP(), thePrefs::FilterLanIPs()) ||
+			   ( // don't test for filtered while ipfilter is still loading,
+			     // it will be filtered when filter loading is finished
+				   theApp->ipfilter->IsReady() &&
+				   theApp->ipfilter->IsFiltered(in_server->GetIP(), true)))) {
+		if (fromUser) {
+			AddLogLineC(
+				CFormat(_("Server not added: The IP of [%s:%d] is filtered or invalid.")) %
+				in_server->GetAddress() % in_server->GetPort());
 		}
 
 		return false;
 	}
 
-	CServer* test_server = GetServerByAddress(in_server->GetAddress(), in_server->GetPort());
-	// Avoid duplicate (dynIP) servers: If the server which is to be added, is a dynIP-server
-	// but we don't know yet it's DN, we need to search for an already available server with
-	// that IP.
+	CServer *test_server = GetServerByAddress(in_server->GetAddress(), in_server->GetPort());
+	// Avoid duplicate (dynIP) servers: if the server to add is a dynIP server whose DN we do
+	// not know yet, search for an already available server with that IP.
 	if (test_server == NULL && in_server->GetIP() != 0) {
 		test_server = GetServerByIPTCP(in_server->GetIP(), in_server->GetPort());
 	}
 
 	if (test_server) {
-		if ( fromUser ) {
-			AddLogLineC(CFormat( _("Server not added: Server with matching IP:Port [%s:%d] found in list.") )
-					% in_server->GetAddress()
-					% in_server->GetPort()
-			);
+		if (fromUser) {
+			AddLogLineC(CFormat(_("Server not added: Server with matching IP:Port [%s:%d] found "
+					      "in list.")) %
+				    in_server->GetAddress() % in_server->GetPort());
 		}
 
 		test_server->ResetFailedCount();
-		Notify_ServerRefresh( test_server );
+		Notify_ServerRefresh(test_server);
 
 		return false;
 	}
@@ -245,90 +255,113 @@ bool CServerList::AddServer(CServer* in_server, bool fromUser)
 	theStats::AddServer();
 
 	m_servers.push_back(in_server);
-	NotifyObservers( EventType( EventType::INSERTED, in_server ) );
+	NotifyObservers(EventType(EventType::INSERTED, in_server));
 
-	if ( fromUser ) {
-		AddLogLineC(CFormat( _("Server added: Server at [%s:%d] using the name '%s'.") )
-				% in_server->GetAddress()
-				% in_server->GetPort()
-				% in_server->GetListName()
-		);
+	if (fromUser) {
+		AddLogLineC(CFormat(_("Server added: Server at [%s:%d] using the name '%s'.")) %
+			    in_server->GetAddress() % in_server->GetPort() % in_server->GetListName());
 	}
-
 
 	return true;
 }
 
+// A non-static server that failed as often as "remove dead server after N retries" allows. At
+// least once, whatever the setting holds: 0 would remove servers that never failed.
+static bool IsPastDeadThreshold(const CServer *server)
+{
+	return !server->IsStaticMember() &&
+	       server->GetFailedCount() >= std::max<uint32>(thePrefs::GetDeadserverRetries(), 1);
+}
 
 void CServerList::ServerStats()
 {
-	uint32 tNow = ::GetTickCount();
+	uint64 tNow = ::GetTickCount64();
+	time_t currentTime = time(NULL);
 
 	if (theApp->IsConnectedED2K() && !m_servers.empty()) {
-		CServer* ping_server = GetNextStatServer();
-		CServer* test = ping_server;
+		CServer *ping_server = GetNextStatServer();
+		CServer *test = ping_server;
 		if (!ping_server) {
 			return;
 		}
 
-		while (ping_server->GetLastPingedTime() && (tNow - ping_server->GetLastPingedTime()) < UDPSERVSTATREASKTIME) {
+		while (ping_server->GetLastPingedTime() &&
+			currentTime < (ping_server->GetLastPingedTime() + UDPSERVSTATREASKTIME)) {
 			ping_server = GetNextStatServer();
 			if (ping_server == test) {
 				return;
 			}
 		}
 
-		if (ping_server->GetFailedCount() >= thePrefs::GetDeadserverRetries() && thePrefs::DeadServer() && !ping_server->IsStaticMember()) {
+		if (thePrefs::DeadServer() && IsPastDeadThreshold(ping_server)) {
 			RemoveServer(ping_server);
 			return;
 		}
 
-		srand((unsigned)time(NULL));
-		ping_server->SetRealLastPingedTime(tNow); // this is not used to calculate the next ping, but only to ensure a minimum delay for premature pings
-		if (!ping_server->GetCryptPingReplyPending() && (!ping_server->GetLastPingedTime() || (tNow - ping_server->GetLastPingedTime()) >= UDPSERVSTATREASKTIME) && theApp->GetPublicIP() && thePrefs::IsServerCryptLayerUDPEnabled()) {
-			// We try a obfsucation ping first and wait 20 seconds for an answer
-			// if it doesn't get responded to, we don't count it as error but continue with a normal ping
+		ping_server->SetRealLastPingedTime(
+			currentTime); // this is not used to calculate the next ping, but only to ensure a
+				      // minimum delay for premature pings
+		if (!ping_server->GetCryptPingReplyPending() &&
+			(!ping_server->GetLastPingedTime() ||
+				currentTime >= (ping_server->GetLastPingedTime() + UDPSERVSTATREASKTIME)) &&
+			theApp->GetPublicIP() && thePrefs::IsServerCryptLayerUDPEnabled()) {
+			// Try an obfuscation ping first and wait 20 seconds for an answer. No
+			// answer is not counted as an error; we continue with a normal ping.
 			ping_server->SetCryptPingReplyPending(true);
 			uint32 nPacketLen = 4 + (uint8)(rand() % 16); // max padding 16 bytes
 			CScopedArray<uint8_t> pRawPacket(nPacketLen);
-			uint32 dwChallenge = (rand() << 17) | (rand() << 2) | (rand() & 0x03);
+			// The challenge keys the server's encrypted reply, so it must not be guessable.
+			uint32 dwChallenge = GetRandomUint32();
 			if (dwChallenge == 0) {
 				dwChallenge++;
 			}
 
 			memcpy(pRawPacket.get(), &dwChallenge, sizeof(uint32));
-			for (uint32 i = 4; i < nPacketLen; i++) { // fillng up the remaining bytes with random data
+			for (uint32 i = 4; i < nPacketLen;
+				i++) { // fillng up the remaining bytes with random data
 				pRawPacket[i] = (uint8)rand();
 			}
 
 			ping_server->SetChallenge(dwChallenge);
-			ping_server->SetLastPinged(tNow);
-			ping_server->SetLastPingedTime((tNow - (uint32)UDPSERVSTATREASKTIME) + 20); // give it 20 seconds to respond
+			ping_server->SetLastPinged(tNow); // in milliseconds, to calculate the ping
+			ping_server->SetLastPingedTime((currentTime - UDPSERVSTATREASKTIME) +
+						       20); // in seconds, give it 20 extra seconds to respond
 
-			AddDebugLogLineN(logServerUDP, CFormat(">> Sending OP__GlobServStatReq (obfuscated) to server %s:%u") % ping_server->GetAddress() % ping_server->GetPort());
+			AddDebugLogLineN(logServerUDP,
+				CFormat(">> Sending OP__GlobServStatReq (obfuscated) to server %s:%u") %
+					ping_server->GetAddress() % ping_server->GetPort());
 
-			CPacket* packet = new CPacket(pRawPacket[1], nPacketLen - 2, pRawPacket[0]);
+			CPacket *packet = new CPacket(pRawPacket[1], nPacketLen - 2, pRawPacket[0]);
 			packet->CopyToDataBuffer(0, pRawPacket.get() + 2, nPacketLen - 2);
 
 			theStats::AddUpOverheadServer(packet->GetPacketSize());
-			theApp->serverconnect->SendUDPPacket(packet, ping_server, true, true /*raw packet*/, 12 /* Port offset is 12 for obfuscated encryption*/);
-		} else if (ping_server->GetCryptPingReplyPending() || theApp->GetPublicIP() == 0 || !thePrefs::IsServerCryptLayerUDPEnabled()){
-			// our obfsucation ping request was not answered, so probably the server doesn'T supports obfuscation
-			// continue with a normal request
-			if (ping_server->GetCryptPingReplyPending() && thePrefs::IsServerCryptLayerUDPEnabled()) {
-				AddDebugLogLineN(logServerUDP, "CryptPing failed for server " + ping_server->GetListName());
+			theApp->serverconnect->SendUDPPacket(packet,
+				ping_server,
+				true,
+				true /*raw packet*/,
+				12 /* Port offset is 12 for obfuscated encryption*/);
+		} else if (ping_server->GetCryptPingReplyPending() || theApp->GetPublicIP() == 0 ||
+			   !thePrefs::IsServerCryptLayerUDPEnabled()) {
+			// our obfsucation ping request was not answered, so probably the server doesn'T
+			// supports obfuscation continue with a normal request
+			if (ping_server->GetCryptPingReplyPending() &&
+				thePrefs::IsServerCryptLayerUDPEnabled()) {
+				AddDebugLogLineN(logServerUDP,
+					"CryptPing failed for server " + ping_server->GetListName());
 			} else if (thePrefs::IsServerCryptLayerUDPEnabled()) {
-				AddDebugLogLineN(logServerUDP, "CryptPing skipped because our public IP is unknown for server " + ping_server->GetListName());
+				AddDebugLogLineN(logServerUDP,
+					"CryptPing skipped because our public IP is unknown for server " +
+						ping_server->GetListName());
 			}
 
 			ping_server->SetCryptPingReplyPending(false);
 
-			CPacket* packet = new CPacket(OP_GLOBSERVSTATREQ, 4, OP_EDONKEYPROT);
+			CPacket *packet = new CPacket(OP_GLOBSERVSTATREQ, 4, OP_EDONKEYPROT);
 			uint32 challenge = 0x55AA0000 + (uint16)rand();
 			ping_server->SetChallenge(challenge);
 			packet->CopyUInt32ToDataBuffer(challenge);
 			ping_server->SetLastPinged(tNow);
-			ping_server->SetLastPingedTime(tNow - (rand() % HR2S(1)));
+			ping_server->SetLastPingedTime(currentTime - (rand() % HR2S(1)));
 			ping_server->AddFailedCount();
 			Notify_ServerRefresh(ping_server);
 			theStats::AddUpOverheadServer(packet->GetPacketSize());
@@ -339,43 +372,48 @@ void CServerList::ServerStats()
 	}
 }
 
-
-void CServerList::RemoveServer(CServer* in_server)
+bool CServerList::RemoveServer(CServer *in_server, bool fromUser)
 {
-	if (in_server == theApp->serverconnect->GetCurrentServer()) {
-		theApp->ShowAlert(_("You are connected to the server you are trying to delete. please disconnect first."), _("Info"), wxOK);
-	} else {
-		CInternalList::iterator it = std::find(m_servers.begin(), m_servers.end(), in_server);
-		if ( it != m_servers.end() ) {
-			if (theApp->downloadqueue->GetUDPServer() == in_server) {
-				theApp->downloadqueue->SetUDPServer( 0 );
-			}
-
-			NotifyObservers( EventType( EventType::REMOVED, in_server ) );
-
-			if (m_serverpos == it) {
-				++m_serverpos;
-			}
-			if (m_statserverpos == it) {
-				++m_statserverpos;
-			}
-			m_servers.erase(it);
-			theStats::DeleteServer();
-
-			Notify_ServerRemove(in_server);
-			delete in_server;
-		}
+	// Only a removal the user asked for is refused, as the server list in the GUI does.
+	if (fromUser && theApp->serverconnect->IsCurrentServer(in_server)) {
+		return false;
 	}
-}
 
+	CInternalList::iterator it = std::find(m_servers.begin(), m_servers.end(), in_server);
+	if (it == m_servers.end()) {
+		return false;
+	}
+
+	NotifyObservers(EventType(EventType::REMOVED, in_server));
+
+	if (m_serverpos == it) {
+		++m_serverpos;
+	}
+	if (m_statserverpos == it) {
+		++m_statserverpos;
+	}
+	m_servers.erase(it);
+	theStats::DeleteServer();
+
+	// Rewritten without it, or a static server comes back on the next start.
+	if (fromUser && in_server->IsStaticMember()) {
+		SaveStaticServers();
+	}
+
+	Notify_ServerRemove(in_server);
+	theApp->ForgetECObject(in_server->ECID());
+	delete in_server;
+	return true;
+}
 
 void CServerList::RemoveAllServers()
 {
-	NotifyObservers( EventType( EventType::CLEARED ) );
+	NotifyObservers(EventType(EventType::CLEARED));
 
 	theStats::DeleteAllServers();
 	// no connection, safely remove all servers
-	while ( !m_servers.empty() ) {
+	while (!m_servers.empty()) {
+		theApp->ForgetECObject(m_servers.back()->ECID());
 		delete m_servers.back();
 		m_servers.pop_back();
 	}
@@ -383,21 +421,21 @@ void CServerList::RemoveAllServers()
 	m_statserverpos = m_servers.end();
 }
 
-
-void CServerList::GetStatus(uint32 &failed, uint32 &user, uint32 &file, uint32 &tuser, uint32 &tfile,float &occ)
+void CServerList::GetStatus(
+	uint32 &failed, uint32 &user, uint32 &file, uint32 &tuser, uint32 &tfile, float &occ)
 {
 	failed = 0;
 	user = 0;
 	file = 0;
-	tuser=0;
+	tuser = 0;
 	tfile = 0;
-	occ=0;
-	uint32 maxusers=0;
+	occ = 0;
+	uint32 maxusers = 0;
 	uint32 tuserk = 0;
 
 	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-		const CServer* const curr = *it;
-		if( curr->GetFailedCount() ) {
+		const CServer *const curr = *it;
+		if (curr->GetFailedCount()) {
 			++failed;
 		} else {
 			user += curr->GetUsers();
@@ -408,51 +446,52 @@ void CServerList::GetStatus(uint32 &failed, uint32 &user, uint32 &file, uint32 &
 
 		if (curr->GetMaxUsers()) {
 			tuserk += curr->GetUsers(); // total users on servers with known maximum
-			maxusers+=curr->GetMaxUsers();
+			maxusers += curr->GetMaxUsers();
 		}
 	}
-	if (maxusers>0) {
-		occ=(float)(tuserk*100)/maxusers;
+	if (maxusers > 0) {
+		occ = (float)(tuserk * 100) / maxusers;
 	}
 }
-
 
 void CServerList::GetUserFileStatus(uint32 &user, uint32 &file)
 {
 	user = 0;
 	file = 0;
 	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-		const CServer* const curr = *it;
-		if( !curr->GetFailedCount() ) {
+		const CServer *const curr = *it;
+		if (!curr->GetFailedCount()) {
 			user += curr->GetUsers();
 			file += curr->GetFiles();
 		}
 	}
 }
 
-
 CServerList::~CServerList()
 {
-	if (thePrefs::GetNetworkED2K() && IsInitialized()) {
+	// HTTP shutdown can leave a completed transfer's notification queued.
+	const CPath temporary(thePrefs::GetConfigDir() + "server.met.download");
+	if (temporary.FileExists())
+		CPath::RemoveFile(temporary);
+	if (IsInitialized()) {
 		SaveServerMet();
 	}
-	while ( !m_servers.empty() ) {
+	while (!m_servers.empty()) {
 		delete m_servers.back();
 		m_servers.pop_back();
 	}
 }
 
-
 void CServerList::LoadStaticServers()
 {
-	if ( !CPath::FileExists(m_staticServersConfig) ) {
+	if (!CPath::FileExists(m_staticServersConfig)) {
 		return;
 	}
 
 	wxFileInputStream stream(m_staticServersConfig);
 	wxTextInputStream f(stream);
 
-	while ( !stream.Eof() ) {
+	while (!stream.Eof()) {
 		wxString line = f.ReadLine();
 
 		// Skip comments
@@ -460,52 +499,45 @@ void CServerList::LoadStaticServers()
 			continue;
 		}
 
-		wxStringTokenizer tokens( line, "," );
+		wxStringTokenizer tokens(line, ",");
 
-		if ( tokens.CountTokens() != 3 ) {
+		if (tokens.CountTokens() != 3) {
 			continue;
 		}
 
-
 		// format is host:port,priority,Name
-		wxString addy = tokens.GetNextToken().Strip( wxString::both );
-		wxString prio = tokens.GetNextToken().Strip( wxString::both );
-		wxString name = tokens.GetNextToken().Strip( wxString::both );
+		wxString addy = tokens.GetNextToken().Strip(wxString::both);
+		wxString prio = tokens.GetNextToken().Strip(wxString::both);
+		wxString name = tokens.GetNextToken().Strip(wxString::both);
 
-		wxString host = addy.BeforeFirst( ':' );
-		wxString port = addy.AfterFirst( ':' );
+		wxString host = addy.BeforeFirst(':');
+		wxString port = addy.AfterFirst(':');
 
-
-		int priority = StrToLong( prio );
+		int priority = StrToLong(prio);
 		if (priority < SRV_PR_MIN || priority > SRV_PR_MAX) {
 			priority = SRV_PR_NORMAL;
 		}
 
-
 		// We need a valid name for the list
-		if ( name.IsEmpty() ) {
+		if (name.IsEmpty()) {
 			name = addy;
 		}
 
+		CServer *server = new CServer(StrToLong(port), host);
 
-		// create server object and add it to the list
-		CServer* server = new CServer( StrToLong( port ), host );
+		server->SetListName(name);
+		server->SetIsStaticMember(true);
+		server->SetPreference(priority);
 
-		server->SetListName( name );
-		server->SetIsStaticMember( true );
-		server->SetPreference( priority );
-
-
-		// Try to add the server to the list
-		if ( !theApp->AddServer( server ) ) {
+		if (!theApp->AddServer(server)) {
 			delete server;
-			CServer* existing = GetServerByAddress( host, StrToULong( port ) );
-			if ( existing) {
-				existing->SetListName( name );
-				existing->SetIsStaticMember( true );
-				existing->SetPreference( priority );
+			CServer *existing = GetServerByAddress(host, StrToULong(port));
+			if (existing) {
+				existing->SetListName(name);
+				existing->SetIsStaticMember(true);
+				existing->SetPreference(priority);
 
-				Notify_ServerRefresh( existing );
+				Notify_ServerRefresh(existing);
 			}
 		}
 	}
@@ -515,43 +547,40 @@ void CServerList::SaveStaticServers()
 {
 	CTextFile file;
 	if (!file.Open(m_staticServersConfig, CTextFile::write)) {
-		AddLogLineN(CFormat( _("Failed to open '%s'") ) % m_staticServersConfig );
+		AddLogLineN(CFormat(_("Failed to open '%s'")) % m_staticServersConfig);
 		return;
 	}
 
 	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-		const CServer* server = *it;
+		const CServer *server = *it;
 
 		if (server->IsStaticMember()) {
-			file.WriteLine(CFormat("%s:%u,%u,%s")
-				% server->GetAddress() % server->GetPort()
-				% server->GetPreferences() % server->GetListName());
+			file.WriteLine(CFormat("%s:%u,%u,%s") % server->GetAddress() % server->GetPort() %
+				       server->GetPreferences() % server->GetListName());
 		}
 	}
 
 	file.Close();
 }
 
-struct ServerPriorityComparator {
+struct ServerPriorityComparator
+{
 	// Return true iff lhs should strictly appear earlier in the list than rhs.
 	// In this case, we want higher priority servers to appear earlier.
-	bool operator()(const CServer* lhs, const CServer* rhs) {
-		wxASSERT
-			(
-			rhs->GetPreferences() == SRV_PR_LOW		||
-			rhs->GetPreferences() == SRV_PR_NORMAL	||
-			rhs->GetPreferences() == SRV_PR_HIGH
-			);
+	bool operator()(const CServer *lhs, const CServer *rhs)
+	{
+		wxASSERT(rhs->GetPreferences() == SRV_PR_LOW || rhs->GetPreferences() == SRV_PR_NORMAL ||
+			 rhs->GetPreferences() == SRV_PR_HIGH);
 		switch (lhs->GetPreferences()) {
-			case SRV_PR_LOW:
-				return false;
-			case SRV_PR_NORMAL:
-				return rhs->GetPreferences() == SRV_PR_LOW;
-			case SRV_PR_HIGH:
-				return rhs->GetPreferences() != SRV_PR_HIGH;
-			default:
-				wxFAIL;
-				return false;
+		case SRV_PR_LOW:
+			return false;
+		case SRV_PR_NORMAL:
+			return rhs->GetPreferences() == SRV_PR_LOW;
+		case SRV_PR_HIGH:
+			return rhs->GetPreferences() != SRV_PR_HIGH;
+		default:
+			wxFAIL;
+			return false;
 		}
 	}
 };
@@ -559,18 +588,17 @@ struct ServerPriorityComparator {
 void CServerList::Sort()
 {
 	m_servers.sort(ServerPriorityComparator());
-	// Once the list has been sorted, it doesn't really make sense to continue
-	// traversing the new order from the old position.  Plus, there's a bug in
-	// version of libstdc++ before gcc4 such that iterators that were equal to
-	// end() were left dangling.
+	// Once the list has been sorted, continuing to traverse the new order from the old position
+	// makes no sense -- and in libstdc++ before gcc4, iterators equal to end() were left
+	// dangling.
 	m_serverpos = m_servers.begin();
 	m_statserverpos = m_servers.begin();
 }
 
-
-CServer* CServerList::GetNextServer(bool bOnlyObfuscated)
+CServer *CServerList::GetNextServer(bool bOnlyObfuscated)
 {
-	while (bOnlyObfuscated && (m_serverpos != m_servers.end()) && !((*m_serverpos)->SupportsObfuscationTCP() || (*m_serverpos)->SupportsObfuscationUDP())) {
+	while (bOnlyObfuscated && (m_serverpos != m_servers.end()) &&
+		!((*m_serverpos)->SupportsObfuscationTCP() || (*m_serverpos)->SupportsObfuscationUDP())) {
 		wxASSERT(*m_serverpos != NULL);
 		++m_serverpos;
 	}
@@ -586,8 +614,7 @@ CServer* CServerList::GetNextServer(bool bOnlyObfuscated)
 	}
 }
 
-
-CServer* CServerList::GetNextStatServer()
+CServer *CServerList::GetNextStatServer()
 {
 	if (m_statserverpos == m_servers.end()) {
 		m_statserverpos = m_servers.begin();
@@ -601,11 +628,10 @@ CServer* CServerList::GetNextStatServer()
 	}
 }
 
-
-CServer* CServerList::GetServerByAddress(const wxString& address, uint16 port) const
+CServer *CServerList::GetServerByAddress(const wxString &address, uint16 port) const
 {
 	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-		CServer* const s = *it;
+		CServer *const s = *it;
 		if (port == s->GetPort() && s->GetAddress() == address) {
 			return s;
 		}
@@ -613,47 +639,43 @@ CServer* CServerList::GetServerByAddress(const wxString& address, uint16 port) c
 	return NULL;
 }
 
-
-CServer* CServerList::GetServerByIP(uint32 nIP) const
+CServer *CServerList::GetServerByIP(uint32 nIP) const
 {
-	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it){
-        CServer* const s = *it;
+	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
+		CServer *const s = *it;
 		if (s->GetIP() == nIP)
 			return s;
 	}
 	return NULL;
 }
 
-
-CServer* CServerList::GetServerByIPTCP(uint32 nIP, uint16 nPort) const
+CServer *CServerList::GetServerByIPTCP(uint32 nIP, uint16 nPort) const
 {
-	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it){
-        CServer* const s = *it;
+	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
+		CServer *const s = *it;
 		if (s->GetIP() == nIP && s->GetPort() == nPort)
 			return s;
 	}
 	return NULL;
 }
 
-
-CServer* CServerList::GetServerByIPUDP(uint32 nIP, uint16 nUDPPort, bool bObfuscationPorts) const
+CServer *CServerList::GetServerByIPUDP(uint32 nIP, uint16 nUDPPort, bool bObfuscationPorts) const
 {
-	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it){
-        CServer* const s =*it;
-		if (s->GetIP() == nIP
-			&& (s->GetPort() == nUDPPort-4
-				|| (bObfuscationPorts && s->GetObfuscationPortUDP() == nUDPPort)
-				|| s->GetPort() == nUDPPort - 12))
+	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
+		CServer *const s = *it;
+		if (s->GetIP() == nIP &&
+			(s->GetPort() == nUDPPort - 4 ||
+				(bObfuscationPorts && s->GetObfuscationPortUDP() == nUDPPort) ||
+				s->GetPort() == nUDPPort - 12))
 			return s;
 	}
 	return NULL;
 }
 
-
-CServer* CServerList::GetServerByECID(uint32 ecid) const
+CServer *CServerList::GetServerByECID(uint32 ecid) const
 {
-	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it){
-        CServer* const s = *it;
+	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
+		CServer *const s = *it;
 		if (s->ECID() == ecid) {
 			return s;
 		}
@@ -661,21 +683,18 @@ CServer* CServerList::GetServerByECID(uint32 ecid) const
 	return NULL;
 }
 
-
-void CServerList::SetStaticServer(CServer* server, bool isStatic)
+void CServerList::SetStaticServer(CServer *server, bool isStatic)
 {
 	server->SetIsStaticMember(isStatic);
 	Notify_ServerRefresh(server);
 	SaveStaticServers();
 }
 
-
-void CServerList::SetServerPrio(CServer* server, uint32 prio)
+void CServerList::SetServerPrio(CServer *server, uint32 prio)
 {
 	server->SetPreference(prio);
 	Notify_ServerRefresh(server);
 }
-
 
 bool CServerList::SaveServerMet()
 {
@@ -689,113 +708,77 @@ bool CServerList::SaveServerMet()
 
 	try {
 		servermet.WriteUInt8(0xE0);
-		servermet.WriteUInt32( m_servers.size() );
+		servermet.WriteUInt32(m_servers.size());
 
-		for ( CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-			const CServer* const server = *it;
+		for (const CServer *server : m_servers) {
+			// Counted as written: a count kept apart from the writes was one too high for a
+			// server without a version.
+			CMemFile tags;
+			uint32 tagcount = 0;
+			auto write = [&tags, &tagcount](const CTag &tag, EUtf8Str encoding = utf8strNone) {
+				tag.WriteTagToFile(&tags, encoding);
+				++tagcount;
+			};
 
-			uint16 tagcount = 12;
 			if (!server->GetListName().IsEmpty()) {
-				++tagcount;
-			}
-			if (!server->GetDynIP().IsEmpty()) {
-				++tagcount;
-			}
-			if (!server->GetDescription().IsEmpty()) {
-				++tagcount;
-			}
-			if (server->GetConnPort() != server->GetPort()) {
-				++tagcount;
+				// This is BOM to keep eMule compatibility
+				write(CTagString(ST_SERVERNAME, server->GetListName()), utf8strOptBOM);
+				write(CTagString(ST_SERVERNAME, server->GetListName()));
 			}
 
-			// For unicoded name, description, and dynip
-			if ( !server->GetListName().IsEmpty() ) {
-				++tagcount;
+			if (!server->GetDynIP().IsEmpty()) {
+				// This is BOM to keep eMule compatibility
+				write(CTagString(ST_DYNIP, server->GetDynIP()), utf8strOptBOM);
+				write(CTagString(ST_DYNIP, server->GetDynIP()));
 			}
-			if ( !server->GetDynIP().IsEmpty() ) {
-				++tagcount;
+
+			if (!server->GetDescription().IsEmpty()) {
+				// This is BOM to keep eMule compatibility
+				write(CTagString(ST_DESCRIPTION, server->GetDescription()), utf8strOptBOM);
+				write(CTagString(ST_DESCRIPTION, server->GetDescription()));
 			}
-			if ( !server->GetDescription().IsEmpty() ) {
-				++tagcount;
+
+			if (server->GetConnPort() != server->GetPort()) {
+				write(CTagString(ST_AUXPORTSLIST, server->GetAuxPortsList()));
 			}
+
+			write(CTagInt32(ST_FAIL, server->GetFailedCount()));
+			write(CTagInt32(ST_PREFERENCE, server->GetPreferences()));
+			write(CTagInt32("users", server->GetUsers()));
+			write(CTagInt32("files", server->GetFiles()));
+			write(CTagInt32(ST_PING, server->GetPing()));
+			// CTagInt32 will actually save an uint32 - safe until Y2106
+			write(CTagInt32(ST_LASTPING, (uint32)server->GetLastPingedTime()));
+			write(CTagInt32(ST_MAXUSERS, server->GetMaxUsers()));
+			write(CTagInt32(ST_SOFTFILES, server->GetSoftFiles()));
+			write(CTagInt32(ST_HARDFILES, server->GetHardFiles()));
 			if (!server->GetVersion().IsEmpty()) {
-				++tagcount;
+				write(CTagString(ST_VERSION, server->GetVersion()), utf8strOptBOM);
+				write(CTagString(ST_VERSION, server->GetVersion()));
 			}
+			write(CTagInt32(ST_UDPFLAGS, server->GetUDPFlags()));
+			write(CTagInt32(ST_LOWIDUSERS, server->GetLowIDUsers()));
 
 			if (server->GetServerKeyUDP(true)) {
-				++tagcount;
+				write(CTagInt32(ST_UDPKEY, server->GetServerKeyUDP(true)));
 			}
 
 			if (server->GetServerKeyUDPIP()) {
-				++tagcount;
+				write(CTagInt32(ST_UDPKEYIP, server->GetServerKeyUDPIP()));
 			}
 
 			if (server->GetObfuscationPortTCP()) {
-				++tagcount;
+				write(CTagInt16(ST_TCPPORTOBFUSCATION, server->GetObfuscationPortTCP()));
 			}
 
 			if (server->GetObfuscationPortUDP()) {
-				++tagcount;
+				write(CTagInt16(ST_UDPPORTOBFUSCATION, server->GetObfuscationPortUDP()));
 			}
 
 			servermet.WriteUInt32(server->GetIP());
 			servermet.WriteUInt16(server->GetPort());
 			servermet.WriteUInt32(tagcount);
-
-			if ( !server->GetListName().IsEmpty() ) {
-				// This is BOM to keep eMule compatibility
-				CTagString( ST_SERVERNAME, server->GetListName()).WriteTagToFile( &servermet,  utf8strOptBOM);
-				CTagString( ST_SERVERNAME, server->GetListName()).WriteTagToFile( &servermet );
-			}
-
-			if ( !server->GetDynIP().IsEmpty() ) {
-				// This is BOM to keep eMule compatibility
-				CTagString( ST_DYNIP, server->GetDynIP()).WriteTagToFile( &servermet, utf8strOptBOM );
-				CTagString( ST_DYNIP, server->GetDynIP()).WriteTagToFile( &servermet );
-			}
-
-			if ( !server->GetDescription().IsEmpty() ) {
-				// This is BOM to keep eMule compatibility
-				CTagString( ST_DESCRIPTION, server->GetDescription()).WriteTagToFile( &servermet, utf8strOptBOM );
-				CTagString( ST_DESCRIPTION, server->GetDescription()).WriteTagToFile( &servermet );
-			}
-
-			if ( server->GetConnPort() != server->GetPort() ) {
-				CTagString( ST_AUXPORTSLIST,	server->GetAuxPortsList()	).WriteTagToFile( &servermet );
-			}
-
-			CTagInt32( ST_FAIL,       server->GetFailedCount()   ).WriteTagToFile( &servermet );
-			CTagInt32( ST_PREFERENCE, server->GetPreferences()   ).WriteTagToFile( &servermet );
-			CTagInt32( "users",  server->GetUsers()         ).WriteTagToFile( &servermet );
-			CTagInt32( "files",  server->GetFiles()         ).WriteTagToFile( &servermet );
-			CTagInt32( ST_PING,       server->GetPing()          ).WriteTagToFile( &servermet );
-			CTagInt32( ST_LASTPING,   server->GetLastPingedTime()).WriteTagToFile( &servermet );
-			CTagInt32( ST_MAXUSERS,   server->GetMaxUsers()      ).WriteTagToFile( &servermet );
-			CTagInt32( ST_SOFTFILES,  server->GetSoftFiles()     ).WriteTagToFile( &servermet );
-			CTagInt32( ST_HARDFILES,  server->GetHardFiles()     ).WriteTagToFile( &servermet );
-			if (!server->GetVersion().IsEmpty()){
-				CTagString( ST_VERSION,	server->GetVersion() ).WriteTagToFile( &servermet, utf8strOptBOM );
-				CTagString( ST_VERSION,	server->GetVersion() ).WriteTagToFile( &servermet );
-			}
-			CTagInt32( ST_UDPFLAGS,   server->GetUDPFlags()      ).WriteTagToFile( &servermet );
-			CTagInt32( ST_LOWIDUSERS, server->GetLowIDUsers()    ).WriteTagToFile( &servermet );
-
-			if (server->GetServerKeyUDP(true)) {
-				CTagInt32(ST_UDPKEY, server->GetServerKeyUDP(true)).WriteTagToFile( &servermet );
-			}
-
-			if (server->GetServerKeyUDPIP()) {
-				CTagInt32(ST_UDPKEYIP, server->GetServerKeyUDPIP()).WriteTagToFile( &servermet );
-			}
-
-			if (server->GetObfuscationPortTCP()) {
-				CTagInt16(ST_TCPPORTOBFUSCATION, server->GetObfuscationPortTCP()).WriteTagToFile( &servermet );
-			}
-
-			if (server->GetObfuscationPortUDP()) {
-				CTagInt16(ST_UDPPORTOBFUSCATION, server->GetObfuscationPortUDP()).WriteTagToFile( &servermet );
-			}
-
+			servermet.Write(tags.GetRawBuffer(), static_cast<size_t>(tags.GetLength()));
 		}
 		// Now server.met.new is ready to be closed and renamed to server.met.
 		// But first rename existing server.met to server.met.bak (replacing old .bak file).
@@ -806,188 +789,185 @@ bool CServerList::SaveServerMet()
 
 		servermet.Close();
 
-	} catch (const CIOFailureException& e) {
-		AddLogLineC("IO failure while writing 'server.met': " + e.what());
+	} catch (const CIOFailureException &e) {
+		AddLogLineC(CFormat(_("IO failure while writing 'server.met': %s")) % e.what());
 		return false;
 	}
 
 	return true;
 }
 
-
 void CServerList::RemoveDeadServers()
 {
-	if ( thePrefs::DeadServer() ) {
-		for ( CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ) {
-			CServer* server = *it++;
-			if ( server->GetFailedCount() > thePrefs::GetDeadserverRetries() && !server->IsStaticMember()) {
+	if (thePrefs::DeadServer()) {
+		for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end();) {
+			CServer *server = *it++;
+			if (IsPastDeadThreshold(server)) {
 				RemoveServer(server);
 			}
 		}
 	}
 }
 
-void CServerList::UpdateServerMetFromURL(const wxString& strURL)
+bool CServerList::UpdateServerMetFromURL(
+	const wxString &strURL, bool showDialog, bool automatic, wxString *error)
 {
-	if (strURL.Find("://") == -1) {
-		AddLogLineC(_("Invalid URL"));
-		return;
+	auto refuse = [error](const wxString &reason) {
+		if (error)
+			*error = reason;
+		AddLogLineN(reason);
+		return false;
+	};
+	if (m_serverMetDownloading) {
+		return refuse(_("A server list download is already in progress."));
 	}
-	m_URLUpdate = strURL;
-	wxString strTempFilename(thePrefs::GetConfigDir() + "server.met.download");
-	CHTTPDownloadThread *downloader = new CHTTPDownloadThread(strURL, strTempFilename, thePrefs::GetConfigDir() + "server.met", HTTP_ServerMet, false, false);
+	m_serverMetAutomatic = automatic;
+	m_serverMetSources.clear();
+	if (strURL.empty()) {
+		m_serverMetSources = thePrefs::GetServerListURLs();
+	} else if (ServerListSources::IsValid(strURL)) {
+		m_serverMetSources.Add(strURL);
+	} else {
+		return refuse(_("Invalid URL"));
+	}
+	if (m_serverMetSources.empty()) {
+		return refuse(_("No server list sources configured"));
+	}
+	m_serverMetSourceIndex = 0;
+	m_serverMetLoaded = false;
+	m_serverMetShowDialog = showDialog;
+	StartNextServerMetDownload();
+	return true;
+}
+
+void CServerList::StartNextServerMetDownload()
+{
+	if (m_serverMetSourceIndex < m_serverMetSources.size()) {
+		const wxString source = m_serverMetSources[m_serverMetSourceIndex++];
+		AddLogLineN(CFormat(_("Start downloading server list from %s")) % DownloadUrlForLog(source));
+		StartServerMetDownload(source, m_serverMetShowDialog);
+	} else {
+		m_serverMetSources.clear();
+	}
+}
+
+void CServerList::StartServerMetDownload(const wxString &url, bool showDialog)
+{
+	m_serverMetURL = url;
+	m_serverMetDownloading = true;
+	m_serverMetShowDialog = showDialog;
+	auto *downloader = new CHTTPDownloadThread(url,
+		thePrefs::GetConfigDir() + "server.met.download",
+		thePrefs::GetConfigDir() + "server.met",
+		m_serverMetAutomatic ? HTTP_ServerMetAuto : HTTP_ServerMet,
+		showDialog,
+		false);
 	downloader->Create();
 	downloader->Run();
 }
 
-
 bool CServerList::DownloadFinished(uint32 result)
 {
-	bool ret = false;
-	if(result == HTTP_Success) {
-		const CPath tempFilename = CPath(thePrefs::GetConfigDir() + "server.met.download");
-
-		// curl succeeded. proceed with server.met loading
-		LoadServerMet(tempFilename);
-		SaveServerMet();
-
-		// So, file is loaded and merged, and also saved
-		CPath::RemoveFile(tempFilename);
-		AddLogLineN(CFormat(_("Finished downloading the server list from %s")) % m_URLUpdate);
-		ret = true;
-	// cppcheck-suppress duplicateBranch
-	} else if (result == HTTP_Skipped) {
-		AddLogLineN(CFormat(_("Skipped download of %s, because requested file is not newer.")) % "server.met");
-	} else {
-		AddLogLineC(CFormat(_("Failed to download %s from %s")) % "server.met" % m_URLUpdate);
+	m_serverMetDownloading = false;
+	const CPath temporary(thePrefs::GetConfigDir() + "server.met.download");
+	if (theApp->IsOnShutDown()) {
+		if (temporary.FileExists())
+			CPath::RemoveFile(temporary);
+		m_serverMetSources.clear();
+		return false;
 	}
-	return ret;
-}
-
-
-void CServerList::AutoUpdate()
-{
-
-	uint8 url_count = theApp->glob_prefs->addresses_list.GetCount();
-
-	if (!url_count) {
-		AddLogLineC(_("No server list address entry in 'addresses.dat' found. Please paste a valid server list address into this file in order to auto-update your server list"));
-		return;
-	}
-	// Do current URL. Callback function will take care of the others.
-	while ( current_url_index < url_count ) {
-		wxString URI = theApp->glob_prefs->addresses_list[current_url_index];
-		// We use wxURL to validate the URI
-		if ( wxURL( URI ).GetError() == wxURL_NOERR ) {
-			// Ok, got a valid URI
-			m_URLUpdate = URI;
-			wxString strTempFilename =
-				thePrefs::GetConfigDir() + "server_auto.met";
-			AddLogLineC(CFormat(
-				_("Start downloading server list from %s")) % URI);
-			CHTTPDownloadThread *downloader = new CHTTPDownloadThread(
-				URI, strTempFilename, thePrefs::GetConfigDir() + "server.met", HTTP_ServerMetAuto, false, false);
-			downloader->Create();
-			downloader->Run();
-
-			return;
-		} else {
-			AddLogLineC(CFormat(
-				_("WARNING: invalid URL specified for auto-updating of servers: %s") ) % URI);
+	bool loaded = false;
+	if (result == HTTP_Success) {
+		loaded = LoadServerMet(temporary, false);
+		if (loaded) {
+			m_serverMetLoaded = true;
+			SaveServerMet();
+			AddLogLineN(CFormat(_("Finished downloading the server list from %s")) %
+				    DownloadUrlForLog(m_serverMetURL));
 		}
-		current_url_index++;
 	}
-	AddLogLineC(_("No valid server.met auto-download url on addresses.dat"));
+	if (temporary.FileExists())
+		CPath::RemoveFile(temporary);
+	if (result == HTTP_Skipped) {
+		AddLogLineN(CFormat(_("Skipped download of %s, because requested file is not newer.")) %
+			    "server.met");
+	}
+	if (result == HTTP_Cancelled) {
+		m_serverMetSources.clear();
+		return false;
+	}
+	if (!loaded && result != HTTP_Skipped) {
+		AddLogLineC(CFormat(_("Failed to download %s from %s")) % "server.met" %
+			    DownloadUrlForLog(m_serverMetURL));
+	}
+	StartNextServerMetDownload();
+	return !m_serverMetDownloading && m_serverMetLoaded;
 }
-
 
 void CServerList::AutoDownloadFinished(uint32 result)
 {
-	if (result == HTTP_Success) {
-		CPath tempFilename = CPath(thePrefs::GetConfigDir() + "server_auto.met");
-
-		// curl succeeded. proceed with server.met loading
-		LoadServerMet(tempFilename);
-		SaveServerMet();
-
-		// So, file is loaded and merged, and also saved
-		CPath::RemoveFile(tempFilename);
-	} else {
-		AddLogLineC(CFormat(_("Failed to download the server list from %s") ) % m_URLUpdate);
-	}
-
-	++current_url_index;
-
-	if (current_url_index < theApp->glob_prefs->addresses_list.GetCount()) {
-		// Next!
-		AutoUpdate();
-	}
+	// Automatic updates merge the same sources without the manual connect action.
+	DownloadFinished(result);
 }
 
-
-void CServerList::ObserverAdded( ObserverType* o )
+void CServerList::ObserverAdded(ObserverType *o)
 {
-	CObservableQueue<CServer*>::ObserverAdded( o );
+	CObservableQueue<CServer *>::ObserverAdded(o);
 
 	EventType::ValueList ilist;
-	ilist.reserve( m_servers.size() );
-	ilist.assign( m_servers.begin(), m_servers.end() );
+	ilist.reserve(m_servers.size());
+	ilist.assign(m_servers.begin(), m_servers.end());
 
-	NotifyObservers( EventType( EventType::INITIAL, &ilist ), o );
+	NotifyObservers(EventType(EventType::INITIAL, &ilist), o);
 }
-
 
 uint32 CServerList::GetAvgFile() const
 {
-	//Since there is no real way to know how many files are in the kad network,
-	//I figure to try to use the ED2K network stats to find how many files the
-	//average user shares..
+	// There is no real way to know how many files are in the Kad network, so use the ED2K
+	// network stats to find how many files the average user shares.
 	uint32 totaluser = 0;
 	uint32 totalfile = 0;
-	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it){
-		const CServer* const curr = *it;
-		//If this server has reported Users/Files and doesn't limit it's files too much
-		//use this in the calculation..
-		if( curr->GetUsers() && curr->GetFiles() && curr->GetSoftFiles() > 1000 ) {
+	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
+		const CServer *const curr = *it;
+		// If this server has reported Users/Files and doesn't limit it's files too much
+		// use this in the calculation..
+		if (curr->GetUsers() && curr->GetFiles() && curr->GetSoftFiles() > 1000) {
 			totaluser += curr->GetUsers();
 			totalfile += curr->GetFiles();
 		}
 	}
-	//If the user count is a little low, don't send back a average..
-	//I added 50 to the count as many servers do not allow a large amount of files to be shared..
-	//Therefore the estimate here will be lower then the actual.
-	//I would love to add a way for the client to send some statistics back so we could see the real
-	//values here..
-	if ( totaluser > 500000 ) {
-		return (totalfile/totaluser)+50;
+	// If the user count is a little low, do not send back an average. 50 is added to the count
+	// because many servers do not allow a large number of files to be shared, so the estimate
+	// is lower than the actual.
+	if (totaluser > 500000) {
+		return (totalfile / totaluser) + 50;
 	} else {
 		return 0;
 	}
 }
 
-
-std::vector<const CServer*> CServerList::CopySnapshot() const
+std::vector<const CServer *> CServerList::CopySnapshot() const
 {
-	std::vector<const CServer*> result;
+	std::vector<const CServer *> result;
 	result.reserve(m_servers.size());
 	result.assign(m_servers.begin(), m_servers.end());
 	return result;
 }
 
-
 void CServerList::FilterServers()
 {
 	CInternalList::iterator it = m_servers.begin();
 	while (it != m_servers.end()) {
-		CServer* server = *it++;
+		CServer *server = *it++;
 
 		if (server->HasDynIP()) {
 			continue;
 		}
 
 		if (theApp->ipfilter->IsFiltered(server->GetIP(), true)) {
-			if (server == theApp->serverconnect->GetCurrentServer()) {
-				AddLogLineC(_("Local server is filtered by the IPFilters, reconnecting to a different server!"));
+			if (theApp->serverconnect->IsCurrentServer(server)) {
+				AddLogLineC(_("Local server is filtered by the IPFilters, reconnecting to a "
+					      "different server!"));
 				theApp->serverconnect->Disconnect();
 				RemoveServer(server);
 				theApp->serverconnect->ConnectToAnyServer();
@@ -998,7 +978,8 @@ void CServerList::FilterServers()
 	}
 }
 
-void CServerList::CheckForExpiredUDPKeys() {
+void CServerList::CheckForExpiredUDPKeys()
+{
 
 	if (!thePrefs::IsServerCryptLayerUDPEnabled()) {
 		return;
@@ -1008,18 +989,22 @@ void CServerList::CheckForExpiredUDPKeys() {
 	uint32 cKeysExpired = 0;
 	uint32 cPingDelayed = 0;
 	const uint32 dwIP = theApp->GetPublicIP();
-	const uint32 tNow = ::GetTickCount();
-	wxASSERT( dwIP != 0 );
+	const time_t currentTime = time(NULL);
+	wxASSERT(dwIP != 0);
 
 	for (CInternalList::const_iterator it = m_servers.begin(); it != m_servers.end(); ++it) {
-        CServer* pServer = *it;
-		if (pServer->SupportsObfuscationUDP() && pServer->GetServerKeyUDP(true) != 0 && pServer->GetServerKeyUDPIP() != dwIP){
+		CServer *pServer = *it;
+		if (pServer->SupportsObfuscationUDP() && pServer->GetServerKeyUDP(true) != 0 &&
+			pServer->GetServerKeyUDPIP() != dwIP) {
 			cKeysTotal++;
 			cKeysExpired++;
-			if (tNow - pServer->GetRealLastPingedTime() < UDPSERVSTATMINREASKTIME){
+			if (currentTime < pServer->GetRealLastPingedTime() + UDPSERVSTATMINREASKTIME) {
 				cPingDelayed++;
 				// next ping: Now + (MinimumDelay - already elapsed time)
-				pServer->SetLastPingedTime((tNow - (uint32)UDPSERVSTATREASKTIME) + (UDPSERVSTATMINREASKTIME - (tNow - pServer->GetRealLastPingedTime())));
+				pServer->SetLastPingedTime(
+					(currentTime - UDPSERVSTATREASKTIME) +
+					(UDPSERVSTATMINREASKTIME -
+						(currentTime - pServer->GetRealLastPingedTime())));
 			} else {
 				pServer->SetLastPingedTime(0);
 			}

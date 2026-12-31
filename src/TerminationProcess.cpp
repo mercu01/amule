@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2004-2011 Marcelo Roberto Jimenez ( phoenix@amule.org )
-// Copyright (c) 2006-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,29 +23,22 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #include "TerminationProcess.h"
 
+#include <wx/intl.h> // Needed for _()
 
-#include <wx/intl.h>		// Needed for _()
-
-
-#include <common/Format.h>	// Needed for CFormat
-#include "Logger.h"		// Needed for AddLogLineM
-
+#include <common/Format.h> // Needed for CFormat
+#include "Logger.h"        // Needed for AddLogLineM
 
 CTerminationProcess::CTerminationProcess(const wxString &cmd)
-:
-wxProcess(),
-m_cmd(cmd)
+: wxProcess()
+, m_cmd(cmd)
 {
 }
-
 
 void CTerminationProcess::OnTerminate(int pid, int status)
 {
-	AddLogLineN(CFormat(_("Command '%s' with pid '%d' has finished with status code '%d'.")) %
-			m_cmd % pid % status);
+	AddLogLineN(CFormat(_("Command '%s' with pid '%d' has finished with status code '%d'.")) % m_cmd %
+		    pid % status);
 	delete this;
 }
-

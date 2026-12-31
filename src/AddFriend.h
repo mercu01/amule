@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -26,20 +26,20 @@
 #ifndef ADDFRIEND_H
 #define ADDFRIEND_H
 
-#include <wx/dialog.h>		// Needed for wxDialog
+#include <wx/dialog.h> // Needed for wxDialog
 
 class CAddFriend : public wxDialog
 {
 public:
-	CAddFriend(wxWindow* parent);
+	CAddFriend(wxWindow *parent);
 	~CAddFriend() {};
 
 protected:
 	wxDECLARE_EVENT_TABLE();
 
 private:
-	void OnAddBtn(wxCommandEvent& evt);
-	void OnCloseBtn(wxCommandEvent& evt);
+	void OnAddBtn(wxCommandEvent &evt);
+	void OnCloseBtn(wxCommandEvent &evt);
 };
 
 #endif

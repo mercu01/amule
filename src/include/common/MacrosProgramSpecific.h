@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -29,22 +29,22 @@
 // Built program specific macros
 
 #ifdef AMULE_DAEMON
-#	define ONLY_ON_DAEMON(x)	x
-#	define NOT_ON_DAEMON(x)
+#define ONLY_ON_DAEMON(x) x
+#define NOT_ON_DAEMON(x)
 #else
-#	define ONLY_ON_DAEMON(x)
-#	define NOT_ON_DAEMON(x)		x
+#define ONLY_ON_DAEMON(x)
+#define NOT_ON_DAEMON(x) x
 #endif
 
 #ifdef CLIENT_GUI
-#	define ONLY_ON_REMOTEGUI(x)	x
-#	define NOT_ON_REMOTEGUI(x)
+#define ONLY_ON_REMOTEGUI(x) x
+#define NOT_ON_REMOTEGUI(x)
 #else
-#	define ONLY_ON_REMOTEGUI(x)
-#	define NOT_ON_REMOTEGUI(x)	x
+#define ONLY_ON_REMOTEGUI(x)
+#define NOT_ON_REMOTEGUI(x) x
 #endif
 
-#define GUI_ONLY(x)	NOT_ON_DAEMON(x)
-#define CORE_ONLY(x)	NOT_ON_REMOTEGUI(x)
+#define GUI_ONLY(x) NOT_ON_DAEMON(x)
+#define CORE_ONLY(x) NOT_ON_REMOTEGUI(x)
 
 #endif // MACROSPROGRAMSPECIFIC_H

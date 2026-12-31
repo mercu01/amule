@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2008-2011 Dévai Tamás ( gonosztopi@amule.org )
-// Copyright (c) 2004-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -28,15 +28,15 @@
 
 class CFileDataIO;
 
-void DecodePreferencesDat(const CFileDataIO& file);
-void DecodeFriendList(const CFileDataIO& file);
-void DecodeServerMet(const CFileDataIO& file);
-void DecodeClientsMet(const CFileDataIO& file);
-void DecodeKnownMet(const CFileDataIO& file);
-void DecodePartMetFile(const CFileDataIO& file);
-void DecodeCanceledMet(const CFileDataIO& file);
+void DecodePreferencesDat(const CFileDataIO &file);
+void DecodeFriendList(const CFileDataIO &file);
+void DecodeServerMet(const CFileDataIO &file);
+void DecodeClientsMet(const CFileDataIO &file);
+void DecodeKnownMet(const CFileDataIO &file);
+void DecodePartMetFile(const CFileDataIO &file);
+void DecodeCanceledMet(const CFileDataIO &file);
 
 /* Not really eD2k related... */
-void DecodeStatisticsDat(const CFileDataIO& file);
+void DecodeStatisticsDat(const CFileDataIO &file);
 
 #endif /* FILEVIEW_ED2KFILES_H */

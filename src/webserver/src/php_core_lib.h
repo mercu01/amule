@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2005-2011 Froenchenko Leonid ( lfroen@gmail.com / http://www.amule.org )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -25,68 +25,76 @@
 #ifndef _PHP_CORE_LIB_H_
 #define _PHP_CORE_LIB_H_
 
-/*
- * This is interface to CPP parts of amuleweb
+/**
+ * Interface to the CPP parts of amuleweb.
  */
 #ifdef __cplusplus
 
+#include "php_syntree.h"
 
-class CWriteStrBuffer {
-		std::list<char *> m_buf_list;
-		int m_total_length;
-		int m_alloc_size;
-		char *m_curr_buf;
-		char *m_buf_ptr;
-		int m_curr_buf_left;
+class CWriteStrBuffer
+{
+	std::list<char *> m_buf_list;
+	int m_total_length;
+	int m_alloc_size;
+	char *m_curr_buf;
+	char *m_buf_ptr;
+	int m_curr_buf_left;
 
-		void AllocBuf();
-	public:
-		CWriteStrBuffer();
-		~CWriteStrBuffer();
+	void AllocBuf();
 
-		void Write(const char *s, int len = -1);
-		void CopyAll(char *dst_buffer);
-		int Length() { return m_total_length; }
+public:
+	CWriteStrBuffer();
+	~CWriteStrBuffer();
+
+	void Write(const char *s, int len = -1);
+	void CopyAll(char *dst_buffer);
+	int Length() { return m_total_length; }
 };
 
 class CWebServerBase;
 class CSession;
 
-class CPhPLibContext {
-		PHP_SYN_NODE *m_syn_tree_top;
-		PHP_SCOPE_TABLE m_global_scope;
+class CPhPLibContext
+{
+	PHP_SYN_NODE *m_syn_tree_top;
+	PHP_SCOPE_TABLE m_global_scope;
 
-		CWriteStrBuffer *m_curr_str_buffer;
+	CWriteStrBuffer *m_curr_str_buffer;
 
-		CWebServerBase *m_server;
-	public:
-		// parse file and take a "snapshot" of global vars
-		CPhPLibContext(CWebServerBase *server, const char *file);
-		CPhPLibContext(CWebServerBase *server, char *php_buf, int len);
-		~CPhPLibContext();
+	CWebServerBase *m_server;
+	bool m_admin = false;
 
-		// init global vars, so parser/execution can start
-		void SetContext();
-		void Execute(CWriteStrBuffer *);
+public:
+	// parse file and take a "snapshot" of global vars
+	CPhPLibContext(CWebServerBase *server, const char *file);
+	CPhPLibContext(CWebServerBase *server, char *php_buf, int len);
+	~CPhPLibContext();
+
+	// init global vars, so parser/execution can start
+	void SetContext();
+	void Execute(CWriteStrBuffer *);
 
 #ifdef __GNUC__
-		static void Printf(const char *str, ...)  __attribute__ ((__format__ (__printf__, 1, 2)));
+	static void Printf(const char *str, ...) __attribute__((__format__(__printf__, 1, 2)));
 #else
-		static void Printf(const char *str, ...);
+	static void Printf(const char *str, ...);
 #endif
-		static void Print(const char *str);
+	static void Print(const char *str);
 
-		static CPhPLibContext *g_curr_context;
+	static CPhPLibContext *g_curr_context;
 
 #ifndef PHP_STANDALONE_EN
-		CWebServerBase *WebServer() { return m_server; }
+	CWebServerBase *WebServer() { return m_server; }
+	void SetAdmin(bool admin) { m_admin = admin; }
+	bool IsAdmin() const { return m_admin; }
 #endif
 };
 
-class CPhpFilter {
-	public:
-		CPhpFilter(CWebServerBase *server, CSession *sess,
-			const char *file, CWriteStrBuffer *buff);
+class CPhpFilter
+{
+public:
+	CPhpFilter(CWebServerBase *server, CSession *sess, const char *file, CWriteStrBuffer *buff);
 };
 
 #endif // __cplusplus

@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2008-2011 Dévai Tamás ( gonosztopi@amule.org )
-// Copyright (c) 2008-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -40,11 +40,11 @@ enum EKadClientSearchRes
 
 class CKadClientSearcher
 {
-      public:
-	virtual	void KadSearchNodeIDByIPResult(EKadClientSearchRes status, const unsigned char* nodeID) = 0;
-	virtual	void KadSearchIPByNodeIDResult(EKadClientSearchRes status, uint32_t ip, uint16_t port) = 0;
+public:
+	virtual void KadSearchNodeIDByIPResult(EKadClientSearchRes status, const unsigned char *nodeID) = 0;
+	virtual void KadSearchIPByNodeIDResult(EKadClientSearchRes status, uint32_t ip, uint16_t port) = 0;
 };
 
-}
+} // namespace Kademlia
 
 #endif /* KADEMLIA_UTILS_KADCLIENTSEARCHER_H */

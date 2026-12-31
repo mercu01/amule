@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2006-2011 Mikkel Schubert ( xaignar@users.sourceforge.net )
-// Copyright (c) 2006-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -26,50 +26,70 @@
 #ifndef SCOPEDPTR_H
 #define SCOPEDPTR_H
 
-#include "OtherFunctions.h"		// Needed for DeleteContents()
+#include "OtherFunctions.h" // Needed for DeleteContents()
 
 /**
- * CScopedPtr is a simple smart pointer.
+ * Sets a bool for the lifetime of the scope.
  *
- * This class is a replacement for std::auto_ptr, with simpler
- * copying schematics, in that it doesn't allow copying or
- * assignment, compared to auto_ptr, which allows only one
- * instance to own a pointer (swapping at assignment).
+ * Both users are notebook page-closing handlers whose own teardown fires a MuleNotify that routes
+ * straight back into the close path for the same tab: the flag makes the re-entry a no-op instead
+ * of a recursive close. It lived privately in SearchDlg.cpp while there was one such handler;
+ * chat's is the second, so it moved here rather than being copied.
  */
-template <typename TYPE>
-class CScopedPtr
+class CScopedFlag
+{
+public:
+	explicit CScopedFlag(bool &flag)
+	: m_flag(flag)
+	{
+		m_flag = true;
+	}
+	~CScopedFlag() { m_flag = false; }
+	CScopedFlag(const CScopedFlag &) = delete;
+	CScopedFlag &operator=(const CScopedFlag &) = delete;
+
+private:
+	bool &m_flag;
+};
+
+/**
+ * A simple smart pointer. A replacement for std::auto_ptr with simpler copying: it allows neither
+ * copying nor assignment, where auto_ptr lets one instance own a pointer and swaps at assignment.
+ */
+template <typename TYPE> class CScopedPtr
 {
 public:
 	/** Constructor. Note that CScopedPtr takes ownership of the pointer. */
-	CScopedPtr(TYPE* ptr)
-		: m_ptr(ptr)
-	{}
-
-	CScopedPtr()
+	CScopedPtr(TYPE *ptr)
+	: m_ptr(ptr)
 	{
-		m_ptr = new TYPE;
 	}
 
+	CScopedPtr() { m_ptr = new TYPE; }
+
 	/** Frees the pointer owned by the instance. */
-	~CScopedPtr()			{ delete m_ptr; }
+	~CScopedPtr() { delete m_ptr; }
 
 	//@{
 	/** Deference operators. */
-	TYPE& operator*() const		{ return *m_ptr; }
-	TYPE* operator->() const	{ return m_ptr; }
+	TYPE &operator*() const { return *m_ptr; }
+	TYPE *operator->() const { return m_ptr; }
 	//@}
 
-
 	/** Returns the actual pointer value. */
-	TYPE* get() const		{ return m_ptr; }
+	TYPE *get() const { return m_ptr; }
 
 	/** Sets the actual pointer to a different value. The old pointer is freed. */
-	void reset(TYPE* ptr = 0)	{ delete m_ptr; m_ptr = ptr; }
+	void reset(TYPE *ptr = 0)
+	{
+		delete m_ptr;
+		m_ptr = ptr;
+	}
 
 	/** Returns the actual pointer. The scoped-ptr will thereafter contain NULL. */
-	TYPE* release()
+	TYPE *release()
 	{
-		TYPE* ptr = m_ptr;
+		TYPE *ptr = m_ptr;
 		m_ptr = 0;
 		return ptr;
 	}
@@ -77,87 +97,83 @@ public:
 private:
 	//@{
 	//! A scoped pointer is neither copyable, nor assignable.
-	CScopedPtr(const CScopedPtr<TYPE>&);
-	CScopedPtr<TYPE>& operator=(const CScopedPtr<TYPE>&);
+	CScopedPtr(const CScopedPtr<TYPE> &);
+	CScopedPtr<TYPE> &operator=(const CScopedPtr<TYPE> &);
 	//@}
 
-	TYPE* m_ptr;
+	TYPE *m_ptr;
 };
 
-
 /**
- * Similar to CScopedPtr, except that an array is expected.
- *
- * @see CScopedPtr
+ * Similar to CScopedPtr, except that an array is expected. @see CScopedPtr
  */
-template <typename TYPE>
-class CScopedArray
+template <typename TYPE> class CScopedArray
 {
 public:
 	/** Constructor. Note that CScopedArray takes ownership of the array. */
-	CScopedArray(TYPE* ptr)
-		: m_ptr(ptr)
-	{}
+	CScopedArray(TYPE *ptr)
+	: m_ptr(ptr)
+	{
+	}
 
 	/** Constructor, allocating nr elements. */
-	CScopedArray(size_t nr)			{ m_ptr = new TYPE[nr]; }
+	CScopedArray(size_t nr) { m_ptr = new TYPE[nr]; }
 
 	/** Frees the array owned by this instance. */
-	~CScopedArray()				{ delete[] m_ptr; }
-
+	~CScopedArray() { delete[] m_ptr; }
 
 	/** Accessor. */
-	TYPE& operator[](unsigned i) const	{ return m_ptr[i]; }
-
+	TYPE &operator[](unsigned i) const { return m_ptr[i]; }
 
 	/** @see CScopedPtr::get */
-	TYPE* get() const			{ return m_ptr; }
+	TYPE *get() const { return m_ptr; }
 
 	/** @see CScopedPtr::reset */
-	void reset(TYPE* ptr = 0)		{ delete[] m_ptr; m_ptr = ptr; }
+	void reset(TYPE *ptr = 0)
+	{
+		delete[] m_ptr;
+		m_ptr = ptr;
+	}
 
 	/** free the existing array and allocate a new one with nr elements */
-	void reset(size_t nr)			{ delete[] m_ptr; m_ptr = new TYPE[nr]; }
+	void reset(size_t nr)
+	{
+		delete[] m_ptr;
+		m_ptr = new TYPE[nr];
+	}
 
 	/** @see CScopedPtr::release */
-	TYPE* release()
+	TYPE *release()
 	{
-		TYPE* ptr = m_ptr;
+		TYPE *ptr = m_ptr;
 		m_ptr = 0;
 		return ptr;
 	}
 
-
 private:
 	//@{
 	//! A scoped array is neither copyable, nor assignable.
-	CScopedArray(const CScopedArray<TYPE>&);
-	CScopedArray<TYPE>& operator=(const CScopedArray<TYPE>&);
+	CScopedArray(const CScopedArray<TYPE> &);
+	CScopedArray<TYPE> &operator=(const CScopedArray<TYPE> &);
 	//@}
 
-	TYPE* m_ptr;
+	TYPE *m_ptr;
 };
 
-
 /**
- * Similar to CScopedPtr, except that a STL container of pointers is expected
- * which has to be freed with DeleteContents.
- *
- * @see CScopedPtr
+ * Similar to CScopedPtr, except that it expects an STL container of pointers, freed with
+ * DeleteContents. @see CScopedPtr
  */
-template <typename STL_CONTAINER>
-class CScopedContainer
+template <typename STL_CONTAINER> class CScopedContainer
 {
 public:
 	/** Constructor. Note that CScopedContainer takes ownership of the array. */
-	CScopedContainer(STL_CONTAINER* ptr)
-		: m_ptr(ptr)
-	{}
-
-	CScopedContainer()
+	CScopedContainer(STL_CONTAINER *ptr)
+	: m_ptr(ptr)
 	{
-		m_ptr = new STL_CONTAINER;
 	}
+
+	CScopedContainer() { m_ptr = new STL_CONTAINER; }
 
 	~CScopedContainer()
 	{
@@ -169,21 +185,20 @@ public:
 
 	//@{
 	/** Deference operators. */
-	STL_CONTAINER& operator*() const	{ return *m_ptr; }
+	STL_CONTAINER &operator*() const { return *m_ptr; }
 	//@}
 
-
 	/** Returns the actual pointer value. */
-	STL_CONTAINER* get() const			{ return m_ptr; }
+	STL_CONTAINER *get() const { return m_ptr; }
 
 private:
 	//@{
 	//! A scoped container is neither copyable, nor assignable.
-	CScopedContainer(const CScopedContainer<STL_CONTAINER>&);
-	CScopedContainer<STL_CONTAINER>& operator=(const CScopedContainer<STL_CONTAINER>&);
+	CScopedContainer(const CScopedContainer<STL_CONTAINER> &);
+	CScopedContainer<STL_CONTAINER> &operator=(const CScopedContainer<STL_CONTAINER> &);
 	//@}
 
-	STL_CONTAINER* m_ptr;
+	STL_CONTAINER *m_ptr;
 };
 
 #endif // SCOPEDPTR_H

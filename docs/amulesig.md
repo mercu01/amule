@@ -27,8 +27,8 @@ in the order below.
 | 3       | 0           | 0         | Server IP (dot-quad)                    | 0          |
 | 4       | 0           | 0         | Server port                             | 0          |
 | 5       | 0           | 0         | `H` or `L` (High-/Low-ID)               | 0          |
-| 6       | 0.0         | As online | Download speed in kB/s                  | As online  |
-| 7       | 0.0         | As online | Upload speed in kB/s                    | As online  |
+| 6       | 0.0         | As online | Download speed in KiB/s                  | As online  |
+| 7       | 0.0         | As online | Upload speed in KiB/s                    | As online  |
 | 8       | 0           | As online | Number of clients waiting for upload    | As online  |
 | 9       | 0           | As online | Number of shared files                  | As online  |
 | 10      | As online   | As online | Nick used on the eD2k network           | As online  |
@@ -51,7 +51,7 @@ For comments and additions on this format please contact
 
 ## Links
 
-* [`amulesig.dat`](https://github.com/amule-org/amule/wiki/Amulesig.dat-file) on
+* [`amulesig.dat`](https://amule-org.github.io/docs/developer/file-formats#amulesigdat) on
   the wiki.
-* [`onlinesig.dat`](https://github.com/amule-org/amule/wiki/Onlinesig.dat-file)
+* [`onlinesig.dat`](https://amule-org.github.io/docs/developer/file-formats#onlinesigdat)
   on the wiki.

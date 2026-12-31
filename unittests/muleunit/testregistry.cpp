@@ -1,7 +1,7 @@
 //
 // MuleUnit: A minimalistic C++ Unit testing framework based on EasyUnit.
 //
-// Copyright (c) 2005-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2004-2011 Barthelemy Dagenais ( barthelemy@prologique.com )
 //
 // This library is free software; you can redistribute it and/or
@@ -19,18 +19,13 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #include "testregistry.h"
 #include "testcase.h"
 #include "test.h"
 
 using namespace muleunit;
 
-
-TestRegistry::TestRegistry()
-{
-}
-
+TestRegistry::TestRegistry() {}
 
 TestRegistry::~TestRegistry()
 {
@@ -40,25 +35,21 @@ TestRegistry::~TestRegistry()
 	}
 }
 
-
 void TestRegistry::addTest(Test *test)
 {
 	instance().add(test);
 }
-
 
 bool TestRegistry::runAndPrint()
 {
 	return instance().runTests();
 }
 
-
-TestRegistry& TestRegistry::instance()
+TestRegistry &TestRegistry::instance()
 {
 	static TestRegistry registry;
 	return registry;
 }
-
 
 void TestRegistry::add(Test *test)
 {
@@ -71,7 +62,6 @@ void TestRegistry::add(Test *test)
 	m_testCases.back()->addTest(test);
 }
 
-
 bool TestRegistry::runTests()
 {
 	bool success = true;
@@ -83,4 +73,3 @@ bool TestRegistry::runTests()
 
 	return success;
 }
-

@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -22,54 +22,44 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 #include "SharedFilePeersListCtrl.h"
-#include "KnownFile.h"		// Do_not_auto_remove
+#include "KnownFile.h" // Do_not_auto_remove
 
-static CGenericClientListCtrlColumn s_sources_column_info[] = {
-	{ ColumnUserName,		wxTRANSLATE("User Name"),	260 },
-	{ ColumnUserDownloaded,		wxTRANSLATE("Downloaded"),	65 },
-	{ ColumnUserSpeedDown,		wxTRANSLATE("Download Speed"),	65 },
-	{ ColumnUserUploaded,		wxTRANSLATE("Uploaded"),	65 },
-	{ ColumnUserSpeedUp,		wxTRANSLATE("Upload Speed"),	65 },
-	{ ColumnUserSpeedUpStable,	wxTRANSLATE("Upload Speed Stable"),	65 },
-	{ ColumnUserSpeedUpWarnings	,wxTRANSLATE("Upload Warnings"),	65 },
-	{ ColumnUserSpeedUpQuality	,wxTRANSLATE("Upload Quality"),	65 },
-	{ ColumnUserAvailable,		wxTRANSLATE("Available Parts"),	170 },
-	{ ColumnUserVersion,		wxTRANSLATE("Version"),		50 },
-	{ ColumnUserQueueRankLocal,	wxTRANSLATE("Upload Status"),	70 },
-	{ ColumnUserQueueRankRemote,wxTRANSLATE("Download Status"),	70 },
-	{ ColumnUserOrigin,		wxTRANSLATE("Origin"),		110 },
-	{ ColumnUserFileNameUpload,	wxTRANSLATE("Local File Name"),	200 },
-	{ ColumnUserSharedFiles,	wxTRANSLATE("Shares File List"), 100 }
-};
-
-wxBEGIN_EVENT_TABLE(CSharedFilePeersListCtrl, CGenericClientListCtrl)
-wxEND_EVENT_TABLE()
-
-CSharedFilePeersListCtrl::CSharedFilePeersListCtrl(
-	wxWindow *parent, wxWindowID winid, const wxPoint& pos, const wxSize& size,
-	long style, const wxValidator& validator, const wxString& name )
-:
-CGenericClientListCtrl( "Peers", parent, winid, pos, size, style | wxLC_OWNERDRAW, validator, name )
+namespace
 {
-	// Setting the sorter function.
-	SetSortFunc( SourceSortProc );
+CGenericClientListCtrlColumn s_sources_column_info[] = { { ColumnUserName, wxTRANSLATE("User Name"), 260 },
+	{ ColumnUserDownloaded, wxTRANSLATE("Downloaded"), 65 },
+	{ ColumnUserSpeedDown, wxTRANSLATE("Download Speed"), 65 },
+	{ ColumnUserUploaded, wxTRANSLATE("Uploaded"), 65 },
+	{ ColumnUserSpeedUp, wxTRANSLATE("Upload Speed"), 65 },
+	{ ColumnUserSpeedUpStable, wxTRANSLATE("Upload Speed Stable"), 65 },
+	{ ColumnUserSpeedUpWarnings, wxTRANSLATE("Upload Warnings"), 65 },
+	{ ColumnUserSpeedUpQuality, wxTRANSLATE("Upload Quality"), 65 },
+	{ ColumnUserAvailable, wxTRANSLATE("Parts on Peer"), 170 },
+	{ ColumnUserVersion, wxTRANSLATE("Version"), 50 },
+	{ ColumnUserQueueRankLocal, wxTRANSLATE("Upload Status"), 70 },
+	{ ColumnUserQueueRankRemote, wxTRANSLATE("Download Status"), 70 },
+	{ ColumnUserOrigin, wxTRANSLATE("Origin"), 110 },
+	{ ColumnUserFileNameUpload, wxTRANSLATE("Local File Name"), 200 },
+	{ ColumnUserSharedFiles, wxTRANSLATE("Shares File List"), 100 } };
+} // namespace
 
+CSharedFilePeersListCtrl::CSharedFilePeersListCtrl(wxWindow *parent,
+	wxWindowID winid,
+	const wxPoint &pos,
+	const wxSize &size,
+	long style,
+	const wxString &name)
+: CGenericClientListCtrl("Peers", parent, winid, pos, size, style, name)
+{
 	m_columndata.n_columns = sizeof(s_sources_column_info) / sizeof(CGenericClientListCtrlColumn);
 	m_columndata.columns = s_sources_column_info;
 
 	InitColumnData();
 }
 
-CSharedFilePeersListCtrl::~CSharedFilePeersListCtrl()
-{
-}
+CSharedFilePeersListCtrl::~CSharedFilePeersListCtrl() {}
 
-int CSharedFilePeersListCtrl::SourceSortProc(wxUIntPtr param1, wxUIntPtr param2, wxIntPtr sortData)
-{
-	return CGenericClientListCtrl::SortProc(param1, param2, s_sources_column_info[sortData & CMuleListCtrl::COLUMN_MASK].cid | (sortData & CMuleListCtrl::SORT_DES));
-}
-
-void CSharedFilePeersListCtrl::SetShowSources(CKnownFile * f, bool b) const
+void CSharedFilePeersListCtrl::SetShowSources(CKnownFile *f, bool b) const
 {
 	f->SetShowPeers(b);
 }

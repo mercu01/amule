@@ -1,0 +1,514 @@
+//
+// This file is part of the aMule Project.
+//
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
+//
+// Any parts of this program contributed by third-party developers are copyrighted
+// by their respective authors.
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+//
+// Experimental server-coordinated NAT-T payload codecs. No socket integration.
+#ifndef AMULE_NAT_SERVER_HOLE_PUNCH_H
+#define AMULE_NAT_SERVER_HOLE_PUNCH_H
+
+#ifdef ENABLE_NATT_SERVER_COORDINATION
+#include "ArchSpecific.h"
+#include "NetworkFunctions.h" // Needed for IsLowID
+#include "include/protocol/Protocols.h"
+#include "include/protocol/ed2k/Client2Server/TCP.h" // Needed for SRV_TCPFLG_LOWID_HOLEPUNCH
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <vector>
+
+namespace NatServerHolePunch
+{
+using Hash = std::array<std::uint8_t, 16>;
+using IPv4 = std::array<std::uint8_t, 4>;
+
+struct Request
+{
+	std::uint32_t targetId;
+	std::uint16_t udpPort;
+};
+struct Info
+{
+	// Octets in wire order, e.g. {192, 0, 2, 1}, not a host-order integer.
+	IPv4 peerIP;
+	std::uint16_t tcpPort;
+	std::uint16_t udpPort;
+	Hash userHash;
+	std::uint8_t role; // Opaque: decoding does not authorize a peer action.
+	// The server ID of the peer described, present only in a frame of 29 bytes or more.
+	std::optional<std::uint32_t> peerId;
+};
+struct Failure
+{
+	std::uint32_t targetId;
+	std::uint8_t reason; // Preserve unknown reasons; never treat one as success.
+};
+
+// Send OP_LOWID_HOLEPUNCH_REQUEST only to a server whose OP_IDCHANGE flags announce it.
+inline bool ServerAcceptsHolePunchRequest(std::uint32_t tcpFlags)
+{
+	return (tcpFlags & SRV_TCPFLG_LOWID_HOLEPUNCH) != 0;
+}
+
+inline bool IsServerTcpOpcode(std::uint8_t opcode)
+{
+	return opcode == NatServerTcp::OP_LOWID_HOLEPUNCH_REQUEST ||
+	       opcode == NatServerTcp::OP_LOWID_HOLEPUNCH_INFO ||
+	       opcode == NatServerTcp::OP_LOWID_HOLEPUNCH_FAIL;
+}
+inline bool IsServerUdpOpcode(std::uint8_t opcode)
+{
+	return opcode == NatServerUdp::OP_NATT_KEEPALIVE;
+}
+inline bool IsPeerUdpOpcode(std::uint8_t opcode)
+{
+	return opcode == NatPeerUdp::OP_NATT_HOLEPUNCH;
+}
+
+namespace Detail
+{
+inline void WriteLE(std::uint8_t *out, std::uint32_t value, std::size_t count)
+{
+	if (count == 2) {
+		PokeUInt16(out, static_cast<uint16>(value));
+	} else {
+		PokeUInt32(out, static_cast<uint32>(value));
+	}
+}
+inline std::uint32_t ReadLE(const std::uint8_t *data, std::size_t count)
+{
+	return count == 2 ? PeekUInt16(data) : PeekUInt32(data);
+}
+} // namespace Detail
+
+// Payloads only: callers must supply transport/protocol/opcode framing separately.
+inline std::array<std::uint8_t, 6> BuildRequest(const Request &request)
+{
+	std::array<std::uint8_t, 6> bytes{};
+	Detail::WriteLE(bytes.data(), request.targetId, 4);
+	Detail::WriteLE(bytes.data() + 4, request.udpPort, 2);
+	return bytes;
+}
+inline std::optional<Request> ParseRequest(const std::uint8_t *data, std::size_t size)
+{
+	if (!data || size < 6) {
+		return std::nullopt;
+	}
+	return Request{ Detail::ReadLE(data, 4), static_cast<std::uint16_t>(Detail::ReadLE(data + 4, 2)) };
+}
+inline std::array<std::uint8_t, 25> BuildInfo(const Info &info)
+{
+	std::array<std::uint8_t, 25> bytes{};
+	std::copy(info.peerIP.begin(), info.peerIP.end(), bytes.begin());
+	Detail::WriteLE(bytes.data() + 4, info.tcpPort, 2);
+	Detail::WriteLE(bytes.data() + 6, info.udpPort, 2);
+	std::copy(info.userHash.begin(), info.userHash.end(), bytes.begin() + 8);
+	bytes[24] = info.role;
+	return bytes;
+}
+inline std::optional<Info> ParseInfo(const std::uint8_t *data, std::size_t size)
+{
+	if (!data || size < 25) {
+		return std::nullopt;
+	}
+	Info info{};
+	std::copy_n(data, 4, info.peerIP.begin());
+	info.tcpPort = static_cast<std::uint16_t>(Detail::ReadLE(data + 4, 2));
+	info.udpPort = static_cast<std::uint16_t>(Detail::ReadLE(data + 6, 2));
+	std::copy_n(data + 8, 16, info.userHash.begin());
+	info.role = data[24];
+	if (size >= 29) {
+		info.peerId = Detail::ReadLE(data + 25, 4);
+	}
+	return info;
+}
+inline std::array<std::uint8_t, 5> BuildFailure(const Failure &failure)
+{
+	std::array<std::uint8_t, 5> bytes{};
+	Detail::WriteLE(bytes.data(), failure.targetId, 4);
+	bytes[4] = failure.reason;
+	return bytes;
+}
+inline std::optional<Failure> ParseFailure(const std::uint8_t *data, std::size_t size)
+{
+	if (!data || size < 5) {
+		return std::nullopt;
+	}
+	return Failure{ Detail::ReadLE(data, 4), data[4] };
+}
+// Keepalive framing: protocol byte 0xE3, NAT-T payload opcode 0x9F, sent via
+// the client's UDP socket to the server TCP port plus 4.
+inline Hash BuildKeepalive(const Hash &ownUserHash)
+{
+	return ownUserHash;
+}
+inline std::optional<Hash> ParseKeepalive(const std::uint8_t *data, std::size_t size)
+{
+	if (!data || size < 16) {
+		return std::nullopt;
+	}
+	Hash hash{};
+	std::copy_n(data, 16, hash.begin());
+	return hash;
+}
+
+// CT_EMULE_UDPPORTS (0xF9) login tag value: high 16 bits Kad UDP port, low 16 bits client UDP
+// port. aMule shares one UDP socket for both, so the two arguments are usually equal.
+inline std::uint32_t BuildUdpPortsLoginValue(std::uint16_t kadUdpPort, std::uint16_t clientUdpPort)
+{
+	return (static_cast<std::uint32_t>(kadUdpPort) << 16) | clientUdpPort;
+}
+
+struct KeepaliveFacts
+{
+	bool settingEnabled = false;
+	bool connected = false;
+	bool serverAnnouncesHolePunch = false;
+	bool weAreLowId = false;
+	std::uint16_t udpPort = 0;
+	// Without uTP, advertising support would enrol a client that cannot act on a punch.
+	bool utpAvailable = false;
+};
+
+// Whether to send OP_SERVER_NATT_KEEPALIVE now: connected to a server that announced
+// SRV_TCPFLG_LOWID_HOLEPUNCH, with the runtime setting on, while we are LowID with UDP enabled
+// and the build can act on it.
+inline bool ShouldSendKeepalive(const KeepaliveFacts &facts)
+{
+	return facts.settingEnabled && facts.connected && facts.serverAnnouncesHolePunch &&
+	       facts.weAreLowId && facts.udpPort != 0 && facts.utpAvailable;
+}
+
+// Do not enrol a build that cannot serve the uTP connection after the punch.
+inline bool ShouldAdvertiseUdpPorts(bool settingEnabled, bool utpAvailable) noexcept
+{
+	return settingEnabled && utpAvailable;
+}
+
+struct RequestFacts
+{
+	std::uint32_t ourId = 0;
+	std::uint32_t sourceId = 0;
+	bool sameServer = false;
+	bool serverAnnouncesHolePunch = false;
+	bool settingEnabled = false;
+	std::uint16_t ourUdpPort = 0;
+	// See KeepaliveFacts::utpAvailable.
+	bool utpAvailable = false;
+};
+
+// Whether to send OP_LOWID_HOLEPUNCH_REQUEST for a LowID source: both ends must be LowID on the
+// same, hole-punch-capable, non-Lugdunum server, the runtime setting must be on, our UDP port
+// must be enabled, and the build must be able to act on the server's word.
+inline bool ShouldRequestLowIdHolePunch(const RequestFacts &facts)
+{
+	if (!facts.settingEnabled || !facts.sameServer || !facts.serverAnnouncesHolePunch ||
+		facts.ourUdpPort == 0 || !facts.utpAvailable) {
+		return false;
+	}
+	return IsLowID(facts.ourId) && IsLowID(facts.sourceId);
+}
+
+struct LowIdServerSourceFacts
+{
+	bool originIsLocalServer = false;
+	bool sourceServerIsOurCurrentServer = false;
+	bool weAreLowId = false;
+	bool serverAnnouncesHolePunch = false;
+	bool settingEnabled = false;
+};
+
+// Whether a LowID server source survives CanAddSource's LowID-while-firewalled drop. ed2k-server
+// sends LowID sources to any LowID requester unconditionally (no opt-in flag needed, confirmed
+// against get_sources.rs), so this only has to confirm the source came from our own current,
+// hole-punch-capable server and that the runtime setting is on.
+inline bool ShouldKeepLowIdServerSource(const LowIdServerSourceFacts &facts)
+{
+	return facts.settingEnabled && facts.originIsLocalServer && facts.sourceServerIsOurCurrentServer &&
+	       facts.weAreLowId && facts.serverAnnouncesHolePunch;
+}
+
+// Server-coordinated punch state.
+
+// A 0x61 names the peer's server ID, so every 0x60 still waiting for its answer can be matched
+// exactly. A request that never gets one expires after 30 s.
+constexpr std::uint64_t kPendingRequestTimeoutMs = 30'000;
+constexpr std::size_t kMaxPendingRequests = 8;
+
+class PendingRequestSet
+{
+public:
+	bool CanSend(std::uint32_t targetId, std::uint64_t now)
+	{
+		Evict(now);
+		return m_pending.size() < kMaxPendingRequests && Find(targetId) == m_pending.end();
+	}
+	void OnSent(std::uint32_t targetId, std::uint64_t now)
+	{
+		Evict(now);
+		if (Find(targetId) == m_pending.end()) {
+			m_pending.push_back({ targetId, now });
+		}
+	}
+	// True when a request for targetId was pending, which makes this side its requester.
+	bool Take(std::uint32_t targetId, std::uint64_t now)
+	{
+		Evict(now);
+		const auto match = Find(targetId);
+		if (match == m_pending.end()) {
+			return false;
+		}
+		m_pending.erase(match);
+		return true;
+	}
+	// A 0x62 identifies the failed target.
+	void Release(std::uint32_t targetId) { Take(targetId, 0); }
+
+private:
+	struct Entry
+	{
+		std::uint32_t targetId;
+		std::uint64_t sentAt;
+	};
+	std::vector<Entry>::iterator Find(std::uint32_t targetId)
+	{
+		return std::find_if(m_pending.begin(), m_pending.end(), [targetId](const Entry &entry) {
+			return entry.targetId == targetId;
+		});
+	}
+	void Evict(std::uint64_t now)
+	{
+		const auto firstLive =
+			std::remove_if(m_pending.begin(), m_pending.end(), [now](const Entry &entry) {
+				return now >= entry.sentAt && now - entry.sentAt >= kPendingRequestTimeoutMs;
+			});
+		m_pending.erase(firstLive, m_pending.end());
+	}
+	std::vector<Entry> m_pending;
+};
+
+// ed2k-server resends 0x61 on purpose, up to three times per side. 10 s spans
+// that burst without silently dropping a later, independent rendezvous for the same peer.
+constexpr std::uint64_t kDuplicateInfoWindowMs = 10'000;
+// Mirrors CRequesterLimiter's cap (NatRendezvousPolicy.h): bounds memory from a server that
+// never repeats, not just a well-behaved one.
+constexpr std::size_t kMaxTrackedDuplicates = 256;
+
+// Suppresses a repeated 0x61 for the same peer: keyed by user hash, which every 0x61 carries
+// regardless of role, unlike the target ID which only the requester side always has.
+class DuplicateInfoSuppressor
+{
+public:
+	// True the first time @p peerHash is seen inside the window; false for a repeat.
+	bool ShouldProcess(const Hash &peerHash, std::uint64_t now)
+	{
+		Evict(now);
+		for (const Entry &entry : m_seen) {
+			if (entry.peerHash == peerHash) {
+				return false;
+			}
+		}
+		if (m_seen.size() >= kMaxTrackedDuplicates) {
+			m_seen.erase(m_seen.begin());
+		}
+		m_seen.push_back({ peerHash, now });
+		return true;
+	}
+
+private:
+	struct Entry
+	{
+		Hash peerHash;
+		std::uint64_t seenAt;
+	};
+	void Evict(std::uint64_t now)
+	{
+		const auto firstLive =
+			std::remove_if(m_seen.begin(), m_seen.end(), [now](const Entry &entry) {
+				return now >= entry.seenAt && now - entry.seenAt >= kDuplicateInfoWindowMs;
+			});
+		m_seen.erase(firstLive, m_seen.end());
+	}
+	std::vector<Entry> m_seen;
+};
+
+// A server can point us at any IP; cap server-directed punches and dials. 20/minute
+// accommodates normal multi-source use while bounding the reach of a hostile server.
+constexpr std::uint64_t kActionWindowMs = 60'000;
+constexpr std::size_t kMaxActionsPerWindow = 20;
+
+// Shared by both dials (requester role) and punches (target role) triggered by 0x61: one global
+// budget, since both are the same risk -- the server choosing our next action.
+class ActionRateLimiter
+{
+public:
+	bool Admit(std::uint64_t now)
+	{
+		Evict(now);
+		if (m_events.size() >= kMaxActionsPerWindow) {
+			return false;
+		}
+		m_events.push_back(now);
+		return true;
+	}
+
+private:
+	void Evict(std::uint64_t now)
+	{
+		while (!m_events.empty() && now >= m_events.front() &&
+			now - m_events.front() >= kActionWindowMs) {
+			m_events.pop_front();
+		}
+	}
+	std::deque<std::uint64_t> m_events;
+};
+
+// A punch reply is accepted for 30 s after the server gives us its peer endpoint.
+constexpr std::uint64_t kExpectedEndpointTtlMs = 30'000;
+
+// What a peer's punch asks of us.
+struct PunchAction
+{
+	enum Kind
+	{
+		None,
+		DialNow,
+		DialLater
+	};
+	Kind kind = None;
+	std::uint16_t tcpPort = 0;
+};
+
+// A server-announced endpoint may trigger one dial back when its UDP punch arrives. The TCP
+// port is kept only for a temporary client; OP_HELLO establishes the peer's actual identity.
+class ExpectedEndpointRegistry
+{
+public:
+	void Register(const IPv4 &peerIP, std::uint16_t tcpPort, std::uint64_t now)
+	{
+		Evict(now);
+		if (tcpPort == 0) {
+			return;
+		}
+		m_expected.push_back({ peerIP, tcpPort, now, std::nullopt });
+	}
+	// Records the UDP port of a dial already started for this endpoint, so the punch that
+	// follows from that same port does not start a second one.
+	void NoteDialled(const IPv4 &peerIP, std::uint16_t udpPort)
+	{
+		const auto match = Find(peerIP);
+		if (match != m_expected.end()) {
+			match->dialledUdpPort = udpPort;
+		}
+	}
+	// A punch from an endpoint we dialled needs nothing more from that port and a dial now
+	// from another; a peer we did not dial gets a dial back later, if no stream arrives.
+	PunchAction Take(const IPv4 &sourceIP, std::uint16_t sourcePort, std::uint64_t now)
+	{
+		Evict(now);
+		const auto match = Find(sourceIP);
+		if (match == m_expected.end()) {
+			return {};
+		}
+		const Entry entry = *match;
+		m_expected.erase(match);
+		if (!entry.dialledUdpPort.has_value()) {
+			return { PunchAction::DialLater, entry.tcpPort };
+		}
+		if (*entry.dialledUdpPort == sourcePort) {
+			return {};
+		}
+		return { PunchAction::DialNow, entry.tcpPort };
+	}
+
+private:
+	struct Entry
+	{
+		IPv4 peerIP;
+		std::uint16_t tcpPort;
+		std::uint64_t registeredAt;
+		std::optional<std::uint16_t> dialledUdpPort;
+	};
+	std::vector<Entry>::iterator Find(const IPv4 &peerIP)
+	{
+		return std::find_if(m_expected.begin(), m_expected.end(), [&peerIP](const Entry &entry) {
+			return entry.peerIP == peerIP;
+		});
+	}
+	void Evict(std::uint64_t now)
+	{
+		const auto firstLive =
+			std::remove_if(m_expected.begin(), m_expected.end(), [now](const Entry &entry) {
+				return now >= entry.registeredAt &&
+				       now - entry.registeredAt >= kExpectedEndpointTtlMs;
+			});
+		m_expected.erase(firstLive, m_expected.end());
+	}
+	std::vector<Entry> m_expected;
+};
+
+// The side that did not request the punch dials back only when the peer's own stream has not
+// arrived by then, which normally leaves a single connection.
+constexpr std::uint64_t kDialBackDelayMs = 3'000;
+constexpr std::size_t kMaxDialBacks = 16;
+
+class DialBackSchedule
+{
+public:
+	struct Entry
+	{
+		IPv4 peerIP;
+		std::uint16_t tcpPort;
+		std::uint16_t udpPort;
+		std::uint64_t dueAt;
+	};
+	void Schedule(const IPv4 &peerIP, std::uint16_t tcpPort, std::uint16_t udpPort, std::uint64_t now)
+	{
+		const auto same = std::find_if(m_entries.begin(),
+			m_entries.end(),
+			[&peerIP](const Entry &entry) { return entry.peerIP == peerIP; });
+		if (same != m_entries.end()) {
+			m_entries.erase(same);
+		} else if (m_entries.size() >= kMaxDialBacks) {
+			m_entries.erase(m_entries.begin());
+		}
+		m_entries.push_back({ peerIP, tcpPort, udpPort, now + kDialBackDelayMs });
+	}
+	std::vector<Entry> TakeDue(std::uint64_t now)
+	{
+		std::vector<Entry> due;
+		const auto firstPending = std::stable_partition(m_entries.begin(),
+			m_entries.end(),
+			[now](const Entry &entry) { return now >= entry.dueAt; });
+		due.assign(m_entries.begin(), firstPending);
+		m_entries.erase(m_entries.begin(), firstPending);
+		return due;
+	}
+
+private:
+	std::vector<Entry> m_entries;
+};
+} // namespace NatServerHolePunch
+#endif // ENABLE_NATT_SERVER_COORDINATION
+#endif // AMULE_NAT_SERVER_HOLE_PUNCH_H

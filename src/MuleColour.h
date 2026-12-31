@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -27,23 +27,54 @@
 
 #include <wx/colour.h>
 #include <wx/settings.h>
-#include <wx/pen.h>   // needed for wxPenStyle enum values
-#include <wx/brush.h> // needed for wxBrushStyle enum values
-#include <wx/font.h>  // needed for wxFontStyle enum values
+#include <wx/pen.h>    // needed for wxPenStyle enum values
+#include <wx/brush.h>  // needed for wxBrushStyle enum values
+#include <wx/font.h>   // needed for wxFontStyle enum values
+#include <wx/window.h> // Needed for wxWindow::GetBackgroundColour (IsListBackgroundDark)
 #include "Types.h"
+#include <cmath> // Needed for std::lround
 
 class wxPen;
 class wxBrush;
 
+// Palette selector for custom-drawn text in list controls. Reads the control's actual background
+// instead of wxSystemSettings::GetAppearance().IsDark(), because native Win32 wxListCtrl
+// (SysListView32) keeps its white background even when the OS reports dark mode via
+// AppsUseLightTheme=0. Foreground colours chosen from IsDark() then render as light text on a
+// still-white list (issue #274, the Windows 11 dark-mode search-tab bug). GTK and macOS do
+// propagate dark backgrounds to lists, so there this luminance test degrades to the same answer as
+// IsDark().
+static inline bool IsListBackgroundDark(const wxWindow *w)
+{
+	const wxColour bg = w->GetBackgroundColour();
+	return (bg.Red() * 299 + bg.Green() * 587 + bg.Blue() * 114) / 1000 < 128;
+}
+
 class CMuleColour
 {
 public:
+	enum ColourComponent
+	{
+		COLOUR_R = 1,
+		COLOUR_G = 2,
+		COLOUR_B = 4
+	};
 
-	enum ColourComponent { COLOUR_R = 1, COLOUR_G = 2, COLOUR_B = 4 };
-
-	CMuleColour() { Init(); Set(0,0,0); }
-	CMuleColour(const wxColour& colour) { Init(); Set(colour.Red(), colour.Green(), colour.Blue()); }
-	CMuleColour(uint8_t r, uint8_t g, uint8_t b) { Init(); Set(r,g,b); }
+	CMuleColour()
+	{
+		Init();
+		Set(0, 0, 0);
+	}
+	CMuleColour(const wxColour &colour)
+	{
+		Init();
+		Set(colour.Red(), colour.Green(), colour.Blue());
+	}
+	CMuleColour(uint8_t r, uint8_t g, uint8_t b)
+	{
+		Init();
+		Set(r, g, b);
+	}
 	CMuleColour(unsigned long rgb)
 	{
 		Init();
@@ -53,36 +84,48 @@ public:
 	CMuleColour(wxSystemColour colour)
 	{
 		Init();
-		const wxColour& wxcolour = wxSystemSettings::GetColour(colour);
+		const wxColour &wxcolour = wxSystemSettings::GetColour(colour);
 		Set(wxcolour.Red(), wxcolour.Green(), wxcolour.Blue());
 	}
 
-	void Init() {
+	void Init()
+	{
 		m_cachedpen = NULL;
 		m_cachedbrush = NULL;
 	}
 
-
-	void Set(uint8_t red, uint8_t green, uint8_t blue) { m_red = red; m_green = green; m_blue = blue; }
+	void Set(uint8_t red, uint8_t green, uint8_t blue)
+	{
+		m_red = red;
+		m_green = green;
+		m_blue = blue;
+	}
 
 	inline uint8_t Red() const { return m_red; }
 	inline uint8_t Green() const { return m_green; }
 	inline uint8_t Blue() const { return m_blue; }
 
-	const CMuleColour& Blend(uint8_t percentage, ColourComponent flags = (ColourComponent)(COLOUR_R | COLOUR_G | COLOUR_B) )
+	const CMuleColour &Blend(
+		uint8_t percentage, ColourComponent flags = (ColourComponent)(COLOUR_R | COLOUR_G | COLOUR_B))
 	{
-		unsigned int red = (unsigned int)(Red() * ((flags & COLOUR_R) ? ((float)percentage/(float)100) : (float)1));
-		unsigned int green = (unsigned int)(Green() * ((flags & COLOUR_G) ? ((float)percentage/(float)100) : (float)1));
-		unsigned int blue = (unsigned int)(Blue() * ((flags & COLOUR_B) ? ((float)percentage/(float)100) : (float)1));
+		unsigned int red =
+			(unsigned int)(Red() *
+				       ((flags & COLOUR_R) ? ((float)percentage / (float)100) : (float)1));
+		unsigned int green =
+			(unsigned int)(Green() *
+				       ((flags & COLOUR_G) ? ((float)percentage / (float)100) : (float)1));
+		unsigned int blue =
+			(unsigned int)(Blue() *
+				       ((flags & COLOUR_B) ? ((float)percentage / (float)100) : (float)1));
 		Set((red < 255) ? red : 255, (green < 255) ? green : 255, (blue < 255) ? blue : 255);
 		return *this;
 	}
 
-	const CMuleColour& BlendWith(const CMuleColour& colour, double covered)
+	const CMuleColour &BlendWith(const CMuleColour &colour, double covered)
 	{
-		unsigned int red = (unsigned int)(Red() + (colour.Red() * covered) + 0.5);
-		unsigned int green = (unsigned int)(Green() + (colour.Green() * covered) + 0.5);
-		unsigned int blue = (unsigned int)(Blue() + (colour.Blue() * covered) + 0.5);
+		unsigned int red = (unsigned int)std::lround(Red() + (colour.Red() * covered));
+		unsigned int green = (unsigned int)std::lround(Green() + (colour.Green() * covered));
+		unsigned int blue = (unsigned int)std::lround(Blue() + (colour.Blue() * covered));
 		Set((red < 255) ? red : 255, (green < 255) ? green : 255, (blue < 255) ? blue : 255);
 		return *this;
 	}
@@ -91,30 +134,28 @@ public:
 
 	bool IsBlack() const { return !Red() && !Blue() && !Green(); }
 
-	bool IsSameAs(const CMuleColour& colour) const { return (Red() == colour.Red()) && (Green() == colour.Green()) && (Blue() == colour.Blue()); }
-
-	operator wxColour() const {
-		return wxColor(m_red, m_green, m_blue);
+	bool IsSameAs(const CMuleColour &colour) const
+	{
+		return (Red() == colour.Red()) && (Green() == colour.Green()) && (Blue() == colour.Blue());
 	}
 
-	const wxPen& GetPen(int width = 1, wxPenStyle style = wxPENSTYLE_SOLID) const;
-	const wxBrush& GetBrush(wxBrushStyle style = wxBRUSHSTYLE_SOLID) const;
+	operator wxColour() const { return wxColor(m_red, m_green, m_blue); }
 
-	// wxSYS_COLOUR_BTNSHADOW happens to equal SYS_COLOUR_LISTBOX on
-	// some Mate/Cinnamon themes (TraditionalOk, Menta) and on KDE
-	// builds without kde-gtk-config, which makes the wxListCtrl
-	// unfocused-selection paint render invisible (#640). Returning
-	// a 50/50 mix of HIGHLIGHT and LISTBOX keeps the selection
-	// readable across all themes while still looking distinctly
+	const wxPen &GetPen(int width = 1, wxPenStyle style = wxPENSTYLE_SOLID) const;
+	const wxBrush &GetBrush(wxBrushStyle style = wxBRUSHSTYLE_SOLID) const;
+
+	// wxSYS_COLOUR_BTNSHADOW happens to equal SYS_COLOUR_LISTBOX on some Mate/Cinnamon themes
+	// (TraditionalOk, Menta) and on KDE builds without kde-gtk-config, which makes the
+	// wxListCtrl unfocused-selection paint render invisible (#640). A 50/50 mix of HIGHLIGHT
+	// and LISTBOX keeps the selection readable across all themes while still looking distinctly
 	// "not the focused one".
 	static wxColour GetUnfocusedHighlight()
 	{
 		const wxColour hl = wxSystemSettings::GetColour(wxSYS_COLOUR_HIGHLIGHT);
 		const wxColour lb = wxSystemSettings::GetColour(wxSYS_COLOUR_LISTBOX);
-		return wxColour(
-			(hl.Red()   + lb.Red())   / 2,
+		return wxColour((hl.Red() + lb.Red()) / 2,
 			(hl.Green() + lb.Green()) / 2,
-			(hl.Blue()  + lb.Blue())  / 2);
+			(hl.Blue() + lb.Blue()) / 2);
 	}
 
 private:
@@ -122,8 +163,8 @@ private:
 	uint8_t m_green;
 	uint8_t m_blue;
 
-	mutable wxPen* m_cachedpen;
-	mutable wxBrush* m_cachedbrush;
+	mutable wxPen *m_cachedpen;
+	mutable wxBrush *m_cachedbrush;
 };
 
 #endif

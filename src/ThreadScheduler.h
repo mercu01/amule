@@ -2,7 +2,7 @@
 // This file is part of the aMule Project.
 //
 // Copyright (c) 2006-2011 Mikkel Schubert ( xaignar@amule.org / http://www.amule.org )
-// Copyright (c) 2006-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -23,19 +23,17 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301, USA
 //
 
-
 #ifndef THREADSCHEDULER_H
 #define THREADSCHEDULER_H
 
+#include <atomic>
 #include <deque>
 #include <map>
 
 #include "Types.h"
 #include "MuleThread.h"
 
-
 class CThreadTask;
-
 
 //! The priority values of tasks.
 enum ETaskPriority
@@ -47,53 +45,73 @@ enum ETaskPriority
 	ETP_Critical
 };
 
-
 /**
- * This class mananges scheduling of background tasks.
+ * Manages the scheduling of background tasks.
  *
- * Currently it is assumed that all tasks are IO intensive,
- * so that only a single task is allowed to proceed at any
- * one time. All threads are run in lowest priority mode.
+ * All tasks are assumed to be IO intensive, so only one runs at a time, and every thread runs at
+ * lowest priority. Tasks are sorted by priority (see ETaskPriority) and age.
  *
- * Tasks are sorted by priority (see ETaskPriority) and age.
- *
- * Note that the scheduler starts in suspended mode, in
- * which tasks are queued but not executed. Call Start()
- * to begin execution of the tasks.
+ * The scheduler starts suspended, queueing tasks without executing them; call Start() to begin.
  */
 class CThreadScheduler
 {
 public:
+	enum class Overwrite
+	{
+		Never,
+		Always,
+		LowerPriority
+	};
+
 	/** Starts execution of queued tasks. */
 	static void Start();
 
 	/**
-	 * Terminates task execution and frees the scheduler object.
-	 *
-	 * Tasks added after this are discarded.
+	 * Terminates task execution and frees the scheduler object. Tasks added afterwards are
+	 * discarded.
 	 */
 	static void Terminate();
 
-
 	/**
-	 * Adds a new task to the queue, returning true if the task was queued.
+	 * Adds a new task to the queue, taking ownership of it, and returns true if it was queued.
 	 *
-	 * Before the task is queued, it is checked against the
-	 * existing tasks based on type and description. If an
-	 * matching task already exists, this task-object is
-	 * discarded. The task is also discarded if the scheduler
-	 * has been terminated. If 'overwrite' is true, any
-	 * existing duplicate task is dropped, and if already
-	 * running, terminated.
-	 *
-	 * Note: This function takes ownership of the task.
+	 * Before queueing, the task is checked against the existing ones by type and description; a
+	 * matching task already present discards this object. It is also discarded if the scheduler
+	 * has been terminated. With `Always`, any existing duplicate is dropped, and terminated
+	 * if already running. `LowerPriority` replaces only a lower-priority duplicate; an
+	 * equal- or higher-priority task keeps its progress.
 	 *
 	 * @see Start
 	 * @see Terminate
 	 */
-	static bool AddTask(CThreadTask* task, bool overwrite = false);
+	static bool AddTask(CThreadTask *task, Overwrite overwrite = Overwrite::Never);
+
+	/** Takes ownership, but queues only if no task of this type is queued or running.
+	 * The check and insertion are atomic. Useful for opportunistic background work.
+	 */
+	static bool AddTaskIfNoneOfType(CThreadTask *task);
+
+	/** Fast presence query, including the running task, without walking the task queue. */
+	static bool HasTaskOfType(const wxString &type);
+
+	/**
+	 * The number of tasks still to be completed: those waiting on the queue, plus the one being
+	 * executed.
+	 *
+	 * For progress reporting, so a caller that has queued a batch can tell how much of it is
+	 * left without tracking completions itself. This is a snapshot taken under the scheduler's
+	 * lock; the worker may have moved on by the time it is read, so treat it as a lower bound
+	 * rather than an exact figure.
+	 *
+	 * @param type Count only tasks of this type, as passed to the CThreadTask constructor;
+	 * empty counts every task. Callers reporting on a batch of their own want the filter: the
+	 * queue is shared, and other subsystems add to it.
+	 */
+	static size_t GetPendingCount(const wxString &type = wxEmptyString);
 
 private:
+	static bool AddTaskInternal(CThreadTask *task, Overwrite overwrite, bool uniqueType);
+
 	CThreadScheduler();
 	~CThreadScheduler();
 
@@ -101,69 +119,63 @@ private:
 	size_t GetTaskCount() const;
 
 	/** Tries to add the given task to the queue, returning true on success. */
-	bool DoAddTask(CThreadTask* task, bool overwrite);
+	bool DoAddTask(CThreadTask *task, Overwrite overwrite);
 
 	/** Creates the actual scheduler thread if none exist. */
 	void CreateSchedulerThread();
 
 	/** Entry function called via internal thread-object. */
-	void* Entry();
+	void *Entry();
 
 	//! Contains a task and its age.
-	typedef std::pair<CThreadTask*, uint32> CEntryPair;
+	typedef std::pair<CThreadTask *, uint32> CEntryPair;
 
 	//! List of currently scheduled tasks.
 	std::deque<CEntryPair> m_tasks;
 
 	//! Specifies if tasks should be resorted by priority.
-	bool	m_tasksDirty;
+	bool m_tasksDirty;
 
-	typedef std::map<wxString, CThreadTask*> CDescMap;
+	typedef std::map<wxString, CThreadTask *> CDescMap;
 	typedef std::map<wxString, CDescMap> CTypeMap;
 	//! Map of current task by type -> desc. Used to avoid duplicate tasks.
 	CTypeMap m_taskDescs;
 
 	//! The actual worker thread.
-	CMuleThread* m_thread;
+	CMuleThread *m_thread;
 	//! The currently running task, if any.
-	CThreadTask* m_currentTask;
+	CThreadTask *m_currentTask;
 
 	friend class CTaskThread;
 	friend struct CTaskSorter;
 };
 
-
 /**
- * Base-class of all threaded tasks.
+ * Base class of all threaded tasks.
  *
- * This class acts as a pseudo-thread, and is transparently
- * executed on a worker thread by the CThreadScheduler
- * class.
- *
- * Note that the task type should be an unique description
- * of the task type, as it is used to detect completion of
- * all tasks of a given type and in duplicate detection
- * with the description. The description should be unique
- * for the given task, such that duplicates can be discovered.
+ * Acts as a pseudo-thread, transparently executed on a worker thread by CThreadScheduler. The task
+ * type should be a unique description of the KIND of task, since it is used to detect completion of
+ * all tasks of a given type and, with the description, to find duplicates. The description should
+ * be unique for the given task.
  */
 class CThreadTask
 {
 public:
 	/**
-	 * @param type Should be a name constant among tasks of the type (hashing, completion, etc).
-	 * @param desc Should be an unique description for this task, for detecting duplicates.
-	 * @param priority Decides how soon the task will be carried out.
+	 * @param type A name constant among tasks of this kind (hashing, completion, ...).
+	 * @param desc A unique description for this task, for detecting duplicates.
+	 * @param priority Decides how soon the task is carried out.
 	 */
-	CThreadTask(const wxString& type, const wxString& desc, ETaskPriority priority = ETP_Normal);
+	CThreadTask(const wxString &type, const wxString &desc, ETaskPriority priority = ETP_Normal);
 
 	/** Needed since CThreadScheduler only works with CThreadTask pointers. */
 	virtual ~CThreadTask();
 
 	/** Returns the task type, used for debugging and duplicate detection. */
-	const wxString& GetType() const;
+	const wxString &GetType() const;
 
 	/** Returns the task description, used for debugging and duplicate detection. */
-	const wxString& GetDesc() const;
+	const wxString &GetDesc() const;
 
 	/** Returns the priority of the task. Used when selecting the next task. */
 	ETaskPriority GetPriority() const;
@@ -187,9 +199,9 @@ private:
 	ETaskPriority m_priority;
 
 	//! The owner (scheduler), used when calling TestDestroy.
-	CMuleThread* m_owner;
+	CMuleThread *m_owner;
 	//! Specifies if the specific task should be aborted.
-	bool m_abort;
+	std::atomic<bool> m_abort;
 
 	friend class CThreadScheduler;
 };

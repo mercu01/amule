@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2026 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -13,6 +13,54 @@
 
 #include "MacAppHelper.h"
 
+extern "C" void mac_set_table_view_flush(void *windowHandle)
+{
+	if (!windowHandle) {
+		return;
+	}
+
+	// wxOSX hands back whichever view it made the peer from: the scroll
+	// view for a scrolled control, the table itself otherwise.
+	NSView *view = (NSView *)windowHandle;
+	NSTableView *table = nil;
+	if ([view isKindOfClass:[NSScrollView class]]) {
+		NSView *doc = [(NSScrollView *)view documentView];
+		if ([doc isKindOfClass:[NSTableView class]]) {
+			table = (NSTableView *)doc;
+		}
+	} else if ([view isKindOfClass:[NSTableView class]]) {
+		table = (NSTableView *)view;
+	}
+
+	if (!table) {
+		return;
+	}
+	if (@available(macOS 11.0, *)) {
+		table.style = NSTableViewStyleFullWidth;
+	}
+}
+
+extern "C" double mac_tab_view_buttons_mid_y(void *windowHandle)
+{
+	NSView *view = (NSView *)windowHandle;
+	if (![view isKindOfClass:[NSTabView class]] || view.superview == nil) {
+		return -1;
+	}
+	NSTabView *tabView = (NSTabView *)view;
+	[tabView layoutSubtreeIfNeeded];
+
+	// The buttons are a private segmented-control subview; its frame is the only public way to
+	// learn where AppKit placed them.
+	for (NSView *sub in tabView.subviews) {
+		if ([sub isKindOfClass:[NSSegmentedControl class]]) {
+			NSView *parent = tabView.superview;
+			NSRect r = [sub convertRect:sub.bounds toView:parent];
+			return parent.isFlipped ? NSMidY(r) : NSHeight(parent.bounds) - NSMidY(r);
+		}
+	}
+	return -1;
+}
+
 extern "C" void mac_set_accessory_mode(bool accessory)
 {
 	[NSApp setActivationPolicy:
@@ -20,11 +68,26 @@ extern "C" void mac_set_accessory_mode(bool accessory)
 		          : NSApplicationActivationPolicyRegular];
 
 	if (!accessory) {
-		// Restoring from Accessory: switching policy gives us a
-		// Dock icon back but doesn't make the app active, so any
-		// subsequent Show(true)/Raise() lands behind whichever app
-		// currently holds focus. Activate explicitly so our window
-		// comes to the foreground.
+		// Restoring from Accessory: switching policy gives us a Dock icon back but does not
+		// make the app active, so any later Show(true)/Raise() lands behind whichever app
+		// currently holds focus. Activate explicitly so our window comes to the foreground.
 		[NSApp activateIgnoringOtherApps:YES];
+	}
+}
+
+bool mac_reveal_in_finder(const char *path)
+{
+	if (path == nullptr) {
+		return false;
+	}
+	@autoreleasepool {
+		NSString *file = [NSString stringWithUTF8String:path];
+		if (file == nil) {
+			return false;
+		}
+		// selectFile: with an empty root opens the enclosing folder and selects
+		// the file in it, which is the behaviour "Show in Finder" implies.
+		return [[NSWorkspace sharedWorkspace] selectFile:file
+							inFileViewerRootedAtPath:@""] ? true : false;
 	}
 }

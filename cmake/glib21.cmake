@@ -9,27 +9,6 @@ if (BUILD_MONOLITHIC OR BUILD_DAEMON)
 	check_include_file (fcntl.h HAVE_FCNTL_H)
 	check_include_file (sys/resource.h HAVE_SYS_RESOURCE_H)
 	check_include_file (sys/statvfs.h HAVE_SYS_STATVFS_H)
-
-	set (TEST_APP "#include <features.h>
-		#ifdef __GNU_LIBRARY__
-			#if (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 1) || (__GLIBC__ > 2)
-				Lucky GNU user
-			#endif
-		#endif"
-	)
-
-	execute_process (COMMAND echo ${TEST_APP}
-		COMMAND ${CMAKE_C_COMPILER} -E -xc -
-		OUTPUT_VARIABLE GLIB_TEST_OUTPUT
-	)
-
-	string (REGEX MATCH "Lucky GNU user" MATCH "${GLIB_TEST_OUTPUT}")
-
-	if (${MATCH})
-		set (__GLIBC__ TRUE)
-		message (STATUS "glibc -- found")
-	endif()
-
 	check_function_exists (posix_fallocate HAVE_POSIX_FALLOCATE)
 endif()
 
@@ -67,21 +46,44 @@ if (NEED_LIB_MULEAPPCORE)
 		set (STDC_HEADERS TRUE)
 	endif()
 
+	# mmap is a *platform capability*, not an external dependency: everything
+	# it needs (sys/mman.h, mmap/munmap, sysconf/_SC_PAGESIZE, sigaction/
+	# SA_SIGINFO) lives in libc.  We therefore probe unconditionally and let
+	# MMAP_SUPPORTED reflect what the platform can actually do; the runtime
+	# MMapEnabled preference (default OFF) decides whether to use it.  The
+	# ENABLE_MMAP build switch (default ON) is only an opt-out escape hatch for
+	# builds that want no mmap code at all (e.g. sanitizer/embedded).
 	if (ENABLE_MMAP)
 		check_include_file (sys/mman.h HAVE_SYS_MMAN_H)
 
 		if (HAVE_SYS_MMAN_H)
+			check_function_exists (mmap HAVE_MMAP)
 			check_function_exists (munmap HAVE_MUNMAP)
+			check_function_exists (sigaction HAVE_SIGACTION)
 
-			if (HAVE_MUNMAP)
+			if (HAVE_MMAP AND HAVE_MUNMAP)
 				check_function_exists (sysconf HAVE_SYSCONF)
 
 				if (HAVE_SYSCONF AND STDC_HEADERS)
-					try_run (PS_RUN_RESULT PS_COMPILE_RESULT
-						${CMAKE_BINARY_DIR}
-						${amule_SOURCE_DIR}/cmake/mmap-test.cpp
-						RUN_OUTPUT_VARIABLE PS_OUTPUT
-					)
+					if (CMAKE_CROSSCOMPILING)
+						# try_run() cannot execute a host binary, so check that the
+						# constant exists rather than that sysconf() answers for it.
+						include (CheckSymbolExists)
+						check_symbol_exists (_SC_PAGESIZE unistd.h HAVE__SC_PAGESIZE_DEFINED)
+						if (HAVE__SC_PAGESIZE_DEFINED)
+							set (PS_RUN_RESULT 0)
+						else()
+							set (PS_RUN_RESULT 1)
+						endif()
+					else()
+						try_run (PS_RUN_RESULT PS_COMPILE_RESULT
+							${CMAKE_BINARY_DIR}
+							${amule_SOURCE_DIR}/cmake/mmap-test.cpp
+							RUN_OUTPUT_VARIABLE PS_OUTPUT
+							# Not WORKING_DIRECTORY, which needs CMake 3.20.
+							ARGS ${CMAKE_BINARY_DIR}
+						)
+					endif()
 
 					if (PS_RUN_RESULT EQUAL 0)
 						message (STATUS "_SC_PAGESIZE found")
@@ -93,10 +95,19 @@ if (NEED_LIB_MULEAPPCORE)
 					message (STATUS "sysconf function not found, mmap support is disabled")
 				endif()
 			else()
-				message (STATUS "munmap function not found, mmap support is disabled")
+				message (STATUS "mmap/munmap not found, mmap support is disabled")
 			endif()
 		else()
 			message (STATUS "sys/mman.h wasn't found, mmap support is disabled")
+		endif()
+
+		# Single source of truth for "mmap can be compiled in on this build".
+		# Gates the FileArea code path, the preferences checkbox, and the EC
+		# advertisement.  The SIGSEGV/SIGBUS recovery handler needs sigaction +
+		# SA_SIGINFO, so require it here too.
+		if (HAVE_MMAP AND HAVE_MUNMAP AND HAVE_SYSCONF AND HAVE__SC_PAGESIZE AND HAVE_SIGACTION)
+			set (MMAP_SUPPORTED TRUE)
+			message (STATUS "mmap support available (runtime-toggleable via MMapEnabled)")
 		endif()
 	endif()
 endif()

@@ -1,7 +1,7 @@
 /*
  * This file is part of the aMule Project.
  *
- * Copyright (c) 2011 aMule Team ( admin@amule.org / http://www.amule.org )
+ * Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
  * Copyright (c) 2011 Dévai Tamás ( gonosztopi@amule.org )
  *
  * Any parts of this program derived from the xMule, lMule or eMule project,
@@ -25,17 +25,14 @@
 
 /**
  * @file
- *
- * @brief Tests for compiler-specific features.
- *
- * This file helps aMule be compiled with various compilers.
+ * @brief Tests for compiler-specific features, so aMule builds with various compilers.
  */
 
 #ifndef COMPILERSPECIFIC_H
 #define COMPILERSPECIFIC_H
 
 #if defined(__SUNPRO_CC)
-#	define	__FUNCTION__	__FILE__+__LINE__
+#define __FUNCTION__ __FILE__ + __LINE__
 #endif
 
 #endif /* COMPILERSPECIFIC_H */

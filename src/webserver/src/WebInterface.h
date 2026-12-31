@@ -3,7 +3,7 @@
 //
 // Copyright (c) 2004-2011 shakraw ( shakraw@users.sourceforge.net )
 // Copyright (c) 2004-2011 Angel Vidal ( kry@amule.org )
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
 // or contributed by third-party developers are copyrighted by their
@@ -31,17 +31,14 @@
 
 #include <wx/timer.h>
 
-
-namespace MuleNotify {
-	class CMuleGUIEvent;
+namespace MuleNotify
+{
+class CMuleGUIEvent;
 }
 
 using MuleNotify::CMuleGUIEvent;
 
-
-class CamulewebApp
-:
-public CaMuleExternalConnector
+class CamulewebApp : public CaMuleExternalConnector
 {
 	class CWebServerBase *m_webserver;
 
@@ -50,50 +47,53 @@ public:
 	void Pre_Shell();
 	void LoadConfigFile();
 	void SaveConfigFile();
-	void LoadAmuleConfig(CECFileConfig& cfg);
-	bool GetTemplateDir(const wxString& templateName, wxString& templateDir);
-	bool CheckDirForTemplate(wxString& dir, const wxString& tmpl);
+	void LoadAmuleConfig(CECFileConfig &cfg);
+	bool GetTemplateDir(const wxString &templateName, wxString &templateDir);
+	bool CheckDirForTemplate(wxString &dir, const wxString &tmpl);
 
 	// other command line switches
-	void	OnInitCmdLine(wxCmdLineParser& amuleweb_parser);
-	bool	OnCmdLineParsed(wxCmdLineParser& parser);
+	void OnInitCmdLine(wxCmdLineParser &amuleweb_parser);
+	bool OnCmdLineParsed(wxCmdLineParser &parser);
 
 	// class data
 	wxString m_TemplateName;
 	wxString m_TemplateDir;
-	bool	m_UseGzip;
+	bool m_UseGzip;
 	CMD4Hash m_AdminPass, m_GuestPass;
-	bool	m_AllowGuest;
+	bool m_AllowGuest;
+	bool GuestLoginEnabled() const { return m_AllowGuest && !m_GuestPass.IsEmpty(); }
 
-	long		m_WebserverPort;
-	bool		m_UPnPWebServerEnabled;
-	int		m_UPnPTCPPort;
-	unsigned int	m_PageRefresh;
-	bool		m_LoadSettingsFromAmule;
+	long m_WebserverPort;
+	bool m_UPnPWebServerEnabled;
+	int m_UPnPTCPPort;
+	unsigned int m_PageRefresh;
+	bool m_LoadSettingsFromAmule;
 
-	bool		m_TemplateOk;
+	bool m_TemplateOk;
+
+	// Requests being processed, for the watchdog's report.
+	int m_activeRequests = 0;
 
 public:
 	virtual void Post_Shell();
 
 	void TextShell(const wxString &prompt);
 
-	virtual wxString SetLocale(const wxString& language);
+	virtual wxString SetLocale(const wxString &language);
 
-	void OnNotifyEvent(CMuleGUIEvent& evt);
-	void OnWatchdogTimer(wxTimerEvent& evt);
+	void OnNotifyEvent(CMuleGUIEvent &evt);
+	void OnWatchdogTimer(wxTimerEvent &evt);
 	wxDECLARE_EVENT_TABLE();
 
 private:
-	virtual bool	OnInit();
-	virtual int	OnRun();
+	virtual bool OnInit();
+	virtual int OnRun();
 
-	bool	m_localTemplate;
-	wxTimer	m_watchdogTimer;
-	long	m_lastWatchdogTick;
+	bool m_localTemplate;
 
-	friend class CScriptWebServer;
-	int	m_activeRequests;
+	// Broadband branch: ticks every 10 seconds to notice a stalled event loop.
+	wxTimer m_watchdogTimer;
+	long m_lastWatchdogTick = 0;
 };
 
 #endif // WEBINTERFACE_H

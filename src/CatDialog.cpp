@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) created by Ornis
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -27,67 +27,60 @@
 #include <wx/colordlg.h>
 
 #ifdef __WINDOWS__
-	#include <io.h> // Do_not_auto_remove
+#include <io.h> // Do_not_auto_remove
 #endif
 
-#include "CatDialog.h"			// Interface declarations.
-#include "DownloadListCtrl.h"		// Needed for CDownloadListCtrl
-#include "TransferWnd.h"		// Needed for CTransferWnd
-#include "amuleDlg.h"			// Needed for CamuleDlg
-#include "SearchDlg.h"			// Needed for UpdateCatChoice
-#include <common/StringFunctions.h>	// Needed for MakeFoldername
-#include "OtherFunctions.h"		// Needed for CastChild
-#include "Preferences.h"		// Needed for CPreferences
-#include "amule.h"			// Needed for theApp
-#include "muuli_wdr.h"			// Needed for CategoriesEditWindow
+#include "CatDialog.h"              // Interface declarations.
+#include "DownloadListCtrl.h"       // Needed for CDownloadListCtrl
+#include "TransferWnd.h"            // Needed for CTransferWnd
+#include "amuleDlg.h"               // Needed for CamuleDlg
+#include "SearchDlg.h"              // Needed for UpdateCatChoice
+#include <common/StringFunctions.h> // Needed for MakeFoldername
+#include "OtherFunctions.h"         // Needed for CastChild
+#include "Preferences.h"            // Needed for CPreferences
+#include "amule.h"                  // Needed for theApp
+#include "muuli_wdr.h"              // Needed for CategoriesEditWindow
 
-
-wxBEGIN_EVENT_TABLE(CCatDialog,wxDialog)
-	EVT_BUTTON(wxID_OK,		CCatDialog::OnBnClickedOk)
-	EVT_BUTTON(IDC_CATCOLOR,	CCatDialog::OnBnClickColor)
-	EVT_BUTTON(IDC_BROWSE,		CCatDialog::OnBnClickedBrowse)
+wxBEGIN_EVENT_TABLE(CCatDialog, wxDialog)
+	EVT_BUTTON(wxID_OK, CCatDialog::OnBnClickedOk)
+	EVT_BUTTON(IDC_CATCOLOR, CCatDialog::OnBnClickColor)
+	EVT_BUTTON(IDC_BROWSE, CCatDialog::OnBnClickedBrowse)
 wxEND_EVENT_TABLE()
 
-/*
- * This class is used in both amule and amulegui. It cannot go into
- * libmuleappgui because of preferences. When the compiler must passes
- * here on the remote client, the variable glob_prefs has two different
- * types, in one case it is (CPreferences *), on the other case it is
- * (CPreferencesRem *). A proper fix involves a class hierarchy redesign.
+/**
+ * Used in both amule and amulegui. It cannot go into libmuleappgui because of preferences: on the
+ * remote client glob_prefs has a different type, (CPreferencesRem *) rather than (CPreferences *).
+ * A proper fix involves a class hierarchy redesign.
  */
-CCatDialog::CCatDialog(wxWindow* parent, bool allowbrowse, int index)
-:
-wxDialog(parent, -1, _("Category"),
-	wxDefaultPosition, wxDefaultSize,
-	wxDEFAULT_DIALOG_STYLE|wxSYSTEM_MENU)
+CCatDialog::CCatDialog(wxWindow *parent, bool allowbrowse, int index)
+: wxDialog(parent, -1, _("Category"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE)
 {
-	wxSizer* content = CategoriesEditWindow(this, true);
+	wxSizer *content = CategoriesEditWindow(this, true);
 	content->Show(this, true);
 	Center();
 	m_category = NULL;
 
-	// Attempt to get the specified category, this may or may not succeed,
-	// we dont really care. If it fails (too high index or such), then we
-	// simply get NULL and create a new category
+	// Try to get the specified category; success does not matter. On failure (too high an
+	// index, say) we get NULL and create a new category.
 	if (index > -1) {
 		m_category = theApp->glob_prefs->GetCategory(index);
 	}
 
 	if (m_category) {
 		// Filling values by the specified category
-		CastChild(IDC_TITLE,	wxTextCtrl)->SetValue(m_category->title);
+		CastChild(IDC_TITLE, wxTextCtrl)->SetValue(m_category->title);
 		// We use the 'raw' filename, since the value is also passed to wxDirSelector
-		CastChild(IDC_INCOMING,	wxTextCtrl)->SetValue(m_category->path.GetRaw());
-		CastChild(IDC_COMMENT,	wxTextCtrl)->SetValue(m_category->comment);
-		CastChild(IDC_PRIOCOMBO,wxChoice)->SetSelection(m_category->prio);
+		CastChild(IDC_INCOMING, wxTextCtrl)->SetValue(m_category->path.GetRaw());
+		CastChild(IDC_COMMENT, wxTextCtrl)->SetValue(m_category->comment);
+		CastChild(IDC_PRIOCOMBO, wxChoice)->SetSelection(m_category->prio);
 
 		m_colour = CMuleColour(m_category->color);
 	} else {
 		// Default values for new categories
-		CastChild(IDC_TITLE,	wxTextCtrl)->SetValue(_("New Category"));
-		CastChild(IDC_INCOMING,	wxTextCtrl)->SetValue(thePrefs::GetIncomingDir().GetRaw());
-		CastChild(IDC_COMMENT,	wxTextCtrl)->SetValue("");
-		CastChild(IDC_PRIOCOMBO,wxChoice)->SetSelection(0);
+		CastChild(IDC_TITLE, wxTextCtrl)->SetValue(_("New Category"));
+		CastChild(IDC_INCOMING, wxTextCtrl)->SetValue(thePrefs::GetIncomingDir().GetRaw());
+		CastChild(IDC_COMMENT, wxTextCtrl)->SetValue("");
+		CastChild(IDC_PRIOCOMBO, wxChoice)->SetSelection(0);
 
 		m_colour = CMuleColour(rand() % 255, rand() % 255, rand() % 255);
 	}
@@ -99,11 +92,7 @@ wxDialog(parent, -1, _("Category"),
 	}
 }
 
-
-CCatDialog::~CCatDialog()
-{
-}
-
+CCatDialog::~CCatDialog() {}
 
 wxBitmap CCatDialog::MakeBitmap()
 {
@@ -116,29 +105,24 @@ wxBitmap CCatDialog::MakeBitmap()
 	return bitmap;
 }
 
-
-void CCatDialog::OnBnClickedBrowse(wxCommandEvent& WXUNUSED(evt))
+void CCatDialog::OnBnClickedBrowse(wxCommandEvent &WXUNUSED(evt))
 {
 	wxString dir = CastChild(IDC_INCOMING, wxTextCtrl)->GetValue();
 
 	dir = wxDirSelector(
-		_("Choose a folder for incoming files"),
-		dir, wxDD_DEFAULT_STYLE, wxDefaultPosition, this);
+		_("Choose a folder for incoming files"), dir, wxDD_DEFAULT_STYLE, wxDefaultPosition, this);
 	if (!dir.IsEmpty()) {
 		CastChild(IDC_INCOMING, wxTextCtrl)->SetValue(dir);
 	}
 }
 
-
-void CCatDialog::OnBnClickedOk(wxCommandEvent& WXUNUSED(evt))
+void CCatDialog::OnBnClickedOk(wxCommandEvent &WXUNUSED(evt))
 {
 	wxString newname = CastChild(IDC_TITLE, wxTextCtrl)->GetValue();
 
 	// No empty names
 	if (newname.IsEmpty()) {
-		wxMessageBox(
-			_("You must specify a name for the category!"),
-			_("Info"), wxOK, this);
+		wxMessageBox(_("You must specify a name for the category!"), _("Info"), wxOK, this);
 		return;
 	}
 
@@ -146,31 +130,29 @@ void CCatDialog::OnBnClickedOk(wxCommandEvent& WXUNUSED(evt))
 
 	// No empty dirs please
 	if (!newpath.IsOk()) {
-		wxMessageBox(
-			_("You must specify a path for the category!"),
-			_("Info"), wxOK, this);
+		wxMessageBox(_("You must specify a path for the category!"), _("Info"), wxOK, this);
 
 		return;
 	}
 
-	// remote gui:
-	// Pass path unchecked (and don't try to create it on the wrong machine...).
-	// It will be checked on the server, and an error message created.
+	// Remote gui: pass the path unchecked, and do not try to create it on the wrong machine. It
+	// is checked on the server, which produces an error message.
 #ifndef CLIENT_GUI
 	if (!newpath.DirExists()) {
 		if (!CPath::MakeDir(newpath)) {
-			wxMessageBox(_("Failed to create incoming dir for category. Please specify a valid path!"),
-				_("Info"), wxOK, this);
+			wxMessageBox(
+				_("Failed to create incoming dir for category. Please specify a valid path!"),
+				_("Info"),
+				wxOK,
+				this);
 			return;
 		}
 	}
 #endif
 
-	// Check if we are using an existing category, and if we are, if it has
-	// been removed in the mean-while. Otherwise create new category.
-	// lfroen: The only place where it could happen, is removing category
-	// from remote gui, while local gui amule have dialog opened in this
-	// category.
+	// Check whether we are using an existing category and whether it has been removed
+	// meanwhile; otherwise create a new one. lfroen: the only way that happens is removing a
+	// category from the remote gui while a local gui amule has a dialog open on it.
 	int index = -1;
 	if (m_category) {
 		// Check if the original category still exists
@@ -189,19 +171,28 @@ void CCatDialog::OnBnClickedOk(wxCommandEvent& WXUNUSED(evt))
 
 	if (!m_category) {
 		// New category, or the old one is gone
-		 theApp->glob_prefs->CreateCategory(
-			m_category, newname, newpath,
+		theApp->glob_prefs->CreateCategory(m_category,
+			newname,
+			newpath,
 			CastChild(IDC_COMMENT, wxTextCtrl)->GetValue(),
 			m_colour.GetULong(),
 			CastChild(IDC_PRIOCOMBO, wxChoice)->GetSelection());
 
 		theApp->amuledlg->m_transferwnd->AddCategory(m_category);
 	} else {
-		theApp->glob_prefs->UpdateCategory(index, newname, newpath,
-		CastChild(IDC_COMMENT, wxTextCtrl)->GetValue(), m_colour.GetULong(),
-		CastChild(IDC_PRIOCOMBO, wxChoice)->GetSelection());
+		theApp->glob_prefs->UpdateCategory(index,
+			newname,
+			newpath,
+			CastChild(IDC_COMMENT, wxTextCtrl)->GetValue(),
+			m_colour.GetULong(),
+			CastChild(IDC_PRIOCOMBO, wxChoice)->GetSelection());
 
 		theApp->amuledlg->m_transferwnd->UpdateCategory(index);
+		// UpdateCategory() may have asked for a shared-files re-walk, when the category's
+		// path changed. It is deliberately not run here: this dialog is modal and about to
+		// EndModal, and opening an app-modal progress dialog on top of one that is closing
+		// invites platform-specific misbehaviour. CTransferWnd runs it after ShowModal()
+		// returns instead, parented to the main window.
 		theApp->amuledlg->m_transferwnd->downloadlistctrl->Refresh();
 		theApp->amuledlg->m_searchwnd->UpdateCatChoice();
 	}
@@ -209,8 +200,7 @@ void CCatDialog::OnBnClickedOk(wxCommandEvent& WXUNUSED(evt))
 	EndModal(wxID_OK);
 }
 
-
-void CCatDialog::OnBnClickColor(wxCommandEvent& WXUNUSED(evt))
+void CCatDialog::OnBnClickColor(wxCommandEvent &WXUNUSED(evt))
 {
 	wxColour newcol = wxGetColourFromUser(this, m_colour);
 	if (newcol.Ok()) {

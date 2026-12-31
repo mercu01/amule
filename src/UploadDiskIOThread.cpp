@@ -1,7 +1,7 @@
 //
 // This file is part of the aMule Project.
 //
-// Copyright (c) 2003-2011 aMule Team ( admin@amule.org / http://www.amule.org )
+// Copyright (c) 2003-2026 aMule Team ( https://amule-org.github.io )
 // Copyright (c) 2002-2011 Merkur ( devs@emule-project.net / http://www.emule-project.net )
 //
 // Any parts of this program derived from the xMule, lMule or eMule project,
@@ -25,56 +25,80 @@
 
 #include "UploadDiskIOThread.h"
 
-#include "updownclient.h"		// Needed for CUpDownClient
-#include "UploadQueue.h"		// Needed for CUploadQueue
-#include "SharedFileList.h"		// Needed for CSharedFileList
-#include "KnownFile.h"			// Needed for CKnownFile
-#include "PartFile.h"			// Needed for CPartFile
-#include "ClientTCPSocket.h"	// Needed for CClientTCPSocket
-#include "Packet.h"				// Needed for CPacket
-#include "MemFile.h"			// Needed for CMemFile
-#include "amule.h"				// Needed for theApp
+#include "updownclient.h"    // Needed for CUpDownClient
+#include "UploadQueue.h"     // Needed for CUploadQueue
+#include "SharedFileList.h"  // Needed for CSharedFileList
+#include "KnownFile.h"       // Needed for CKnownFile
+#include "PartFile.h"        // Needed for CPartFile
+#include "ClientTCPSocket.h" // Needed for CClientTCPSocket
+#include "Packet.h"          // Needed for CPacket
+#include "amule.h"           // Needed for theApp
+#include "GetTickCount.h"    // Needed for TheTime
 #include "Logger.h"
-#include "OtherFunctions.h"		// Needed for GetFiletype / ftArchive
+#include "OtherFunctions.h" // Needed for IsUploadCompressible
 #include "MD4Hash.h"
-#include "ScopedPtr.h"			// Needed for CScopedArray
 #include "UploadBandwidthThrottler.h"
-#include "Statistics.h"			// Needed for theStats
+#include "UploadBlockLists.h" // Needed for PushDoneBlock
+#include "Statistics.h"       // Needed for theStats
+#include "UploadPacketBuilder.h"
 
-#include <protocol/Protocols.h>
-#include <protocol/ed2k/Client2Client/TCP.h>
-#include <algorithm>			// Needed for std::min / std::max
-#include <zlib.h>
+#include <algorithm>
+#include <exception>
+#include <cstring>
 
-// eMule ref: UploadDiskIOThread.cpp:43-45
-#define SLOT_COMPRESSIONCHECK_DATARATE	(1024*150)	// 150 KB/s — above this we may disable compression
-#define MAX_FINISHED_REQUESTS_COMPRESSION	15			// max queued finished reads before disabling compression
-#define BIGBUFFER_MINDATARATE			(75 * 1024)	// eMule: BIGBUFFER_MINDATARATE
+#define SLOT_COMPRESSIONCHECK_DATARATE (1024 * 150) // 150 KB/s -- above this we may disable compression
+#define BIGBUFFER_MINDATARATE (75 * 1024)           // eMule: BIGBUFFER_MINDATARATE
 
+// Max cached complete-file read handles (OpenFile_Struct::file). Past the cap the least
+// recently used idle struct is evicted as a new one is created.
+static const size_t MAX_CACHED_OPEN_FILES = 32;
 
-// eMule ref: CUploadDiskIOThread::CUploadDiskIOThread() — line 49
+// Close a cached handle after this many idle seconds: an idle handle would block a rename or
+// delete on Windows and an unmount everywhere.
+static const uint32 MAX_IDLE_OPEN_FILE_SECONDS = 60;
+
+// Use one spelling for admission, outstanding permits and cached handles.
+static std::string StoragePath(const CPath &path)
+{
+	wxString spelled = path.GetRaw();
+#ifdef __WINDOWS__
+	spelled.Replace("\\", "/");
+	spelled = spelled.Lower();
+#endif
+	return spelled.ToStdString(wxConvUTF8);
+}
+
+#ifdef __WINDOWS__
+static constexpr bool WINDOWS_STORAGE = true;
+#else
+static constexpr bool WINDOWS_STORAGE = false;
+#endif
+
+// eMule ref: CUploadDiskIOThread::CUploadDiskIOThread()
 CUploadDiskIOThread::CUploadDiskIOThread()
-	: wxThread(wxTHREAD_JOINABLE)
-	, m_condition(m_mutex)
+: wxThread(wxTHREAD_JOINABLE)
+, m_condition(m_mutex)
 {
 	m_bRun = false;
-	m_bSignalThrottler = false;
 	m_bNewBlocksPending = false;
 	m_bSocketNeedsPending = false;
 
 	wxMutexLocker lock(m_mutex);
 	if (Create() == wxTHREAD_NO_ERROR) {
-		Run();
+		m_bRun = true;
+		m_started = Run() == wxTHREAD_NO_ERROR;
+		if (!m_started) {
+			m_bRun = false;
+		}
 	}
 }
 
 CUploadDiskIOThread::~CUploadDiskIOThread()
 {
-	wxASSERT( !m_bRun );
+	wxASSERT(!m_bRun);
 }
 
-
-// eMule ref: CUploadDiskIOThread::EndThread() — line 77
+// eMule ref: CUploadDiskIOThread::EndThread()
 void CUploadDiskIOThread::EndThread()
 {
 	{
@@ -82,15 +106,15 @@ void CUploadDiskIOThread::EndThread()
 		m_bRun = false;
 		m_condition.Signal();
 	}
-	Wait();	// join — replaces m_eventThreadEnded->Lock()
+	if (m_started) {
+		Wait();
+		m_started = false;
+	}
 }
 
-
-// eMule ref: CUploadDiskIOThread::NewBlockRequestsAvailable() — UploadDiskIOThread.h:55
-// Called by main thread when new block requests are added for a client.
-// Uses a sticky flag so the signal is not lost if the thread is between iterations
-// (not yet sleeping in WaitTimeout). Without the flag, wxCondition::Signal() is a
-// pure pulse — it is dropped if no thread is currently waiting.
+// Called by the main thread when new block requests are added for a client. Uses a sticky flag so
+// the signal is not lost when the thread is between iterations: wxCondition::Signal() is a pure
+// pulse and is dropped if no thread is waiting.
 void CUploadDiskIOThread::NewBlockRequestsAvailable()
 {
 	wxMutexLocker lock(m_mutex);
@@ -98,9 +122,7 @@ void CUploadDiskIOThread::NewBlockRequestsAvailable()
 	m_condition.Signal();
 }
 
-
-// eMule ref: CUploadDiskIOThread::SocketNeedsMoreData() — UploadDiskIOThread.h:56
-// Called by throttler when it drains a socket and needs more data.
+// Called by a sending socket when queued payload falls below its refill target.
 void CUploadDiskIOThread::SocketNeedsMoreData()
 {
 	wxMutexLocker lock(m_mutex);
@@ -108,457 +130,633 @@ void CUploadDiskIOThread::SocketNeedsMoreData()
 	m_condition.Signal();
 }
 
-
-// eMule ref: CUploadDiskIOThread::RunInternal() — line 84
-void* CUploadDiskIOThread::Entry()
+// eMule ref: CUploadDiskIOThread::RunInternal()
+ReadRequest_Struct::~ReadRequest_Struct()
 {
-	m_bRun = true;
-
-	while (m_bRun)	// eMule ref: line 88
-	{
-		// eMule ref: lines 92-109 — reset events, lock upload list, iterate clients
-		{
-			wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
-			const CClientRefList& uploadList = theApp->uploadqueue->GetUploadingList();
-
-			for (CClientRefList::const_iterator it = uploadList.begin(); it != uploadList.end(); ++it)
-			{
-				CUpDownClient* client = it->GetClient();
-				if (client != NULL && client->GetSocket() != NULL && client->IsConnected())
-				{
-					StartCreateNextBlockPackage(client);
-				}
-			}
-		}
-
-		// eMule ref: lines 112-143 — drain pending IO / finished IO
-		// Simplified: reads are synchronous, so m_listPendingIO doesn't exist.
-		// All completed reads are already in m_listFinishedIO.
-		while (!m_listFinishedIO.empty())	// eMule ref: line 142
-		{
-			ReadRequest_Struct* req = m_listFinishedIO.front();
-			m_listFinishedIO.pop_front();
-			ReadCompletionRoutine(req);
-		}
-
-		// eMule ref: lines 146-149 — signal throttler if we put new data on a socket
-		if (m_bSignalThrottler && theApp->uploadBandwidthThrottler != NULL)
-		{
-			theApp->uploadBandwidthThrottler->NewUploadDataAvailable();
-			m_bSignalThrottler = false;
-		}
-
-		// eMule ref: line 152-155 — WaitForMultipleObjects(events, 500ms)
-		// Replaced with: wxCondition::WaitTimeout(500ms) with sticky-flag check.
-		// wxCondition::Signal() is a pure pulse — it is dropped if no thread is
-		// currently blocked in WaitTimeout(). The sticky flags (m_bNewBlocksPending,
-		// m_bSocketNeedsPending) are set under m_mutex by callers, so we check them
-		// before sleeping and skip the wait if a signal arrived since last iteration.
-		// 500ms matches eMule's WaitForMultipleObjects timeout.
-		{
-			wxMutexLocker lock(m_mutex);
-			if (m_bRun && !m_bNewBlocksPending && !m_bSocketNeedsPending) {
-				m_condition.WaitTimeout(500);
-			}
-			m_bNewBlocksPending = false;
-			m_bSocketNeedsPending = false;
-		}
-	}
-
-	// Cleanup — eMule ref: lines 157-180
-	// No overlapped I/O to cancel. Just clear the open files list.
-	for (std::list<OpenFile_Struct*>::iterator it = m_listOpenFiles.begin(); it != m_listOpenFiles.end(); ++it) {
-		delete *it;
-	}
-	m_listOpenFiles.clear();
-
-	// Discard any unprocessed finished reads
-	for (std::list<ReadRequest_Struct*>::iterator it = m_listFinishedIO.begin(); it != m_listFinishedIO.end(); ++it) {
-		delete *it;
-	}
-	m_listFinishedIO.clear();
-
-	return NULL;
+	ReleasePartFile();
 }
 
-
-// eMule ref: CUploadDiskIOThread::StartCreateNextBlockPackage() — line 185
-void CUploadDiskIOThread::StartCreateNextBlockPackage(CUpDownClient* client)
+void ReadRequest_Struct::ReleasePartFile()
 {
-	// eMule ref: lines 188-189 — lock block lists
+	if (pPartFile != nullptr) {
+		--pPartFile->m_pendingUploadReads;
+		pPartFile = nullptr;
+	}
+}
+
+void *CUploadDiskIOThread::Entry()
+{
+	try {
+		m_pool = std::make_unique<StorageReadPool<ReadRequest_Struct>>(
+			[](ReadRequest_Struct &req) { req.result = ReadBlock(&req); },
+			[this] { NewBlockRequestsAvailable(); });
+	} catch (const std::exception &error) {
+		AddLogLineC(CFormat(_("Could not start the upload disk readers: %s")) % error.what());
+		m_bRun = false;
+		return nullptr;
+	}
+	uint64 lastErrorLog = 0;
+	while (m_bRun) {
+		try {
+			DispatchReads();
+		} catch (const std::exception &error) {
+			// Uploads stall silently if this thread stops, so report and keep going.
+			const uint64 now = GetTickCount64();
+			if (lastErrorLog == 0 || now - lastErrorLog >= 60000) {
+				lastErrorLog = now;
+				AddLogLineC(CFormat(_("Upload disk reader error: %s")) % error.what());
+			}
+		}
+		wxMutexLocker lock(m_mutex);
+		if (m_bRun && !m_bNewBlocksPending && !m_bSocketNeedsPending) {
+			m_condition.WaitTimeout(500);
+		}
+	}
+	m_pool->Stop();
+	DrainCompletions(false);
+	m_pool.reset();
+	// Shutdown only: no shared lock is held, and workers no longer access handles.
+	m_listOpenFiles.clear();
+	return nullptr;
+}
+
+void CUploadDiskIOThread::DispatchReads()
+{
+	{
+		wxMutexLocker lock(m_mutex);
+		m_bNewBlocksPending = false;
+		m_bSocketNeedsPending = false;
+	}
+	DrainCompletions(true);
+	const uint64 now = GetTickCount64();
+	if ((m_storageRefreshed == 0 || now - m_storageRefreshed >= 5000) &&
+		m_pool->CanSubmit("storage-discovery")) {
+		// Network providers may block even when resolving a mapped drive.
+		// Keep discovery on a bounded worker and use the previous snapshot.
+		auto req = std::make_unique<ReadRequest_Struct>();
+		req->storageMap = std::make_unique<UploadStorageMap>();
+		req->resolveDirectories.assign(m_readDirectories.begin(), m_readDirectories.end());
+#ifdef __WINDOWS__
+		// Publish local identities before consulting any network provider.
+		req->discoverNetwork = m_storageMapReady;
+#endif
+		if (m_pool->Submit("storage-discovery", req)) {
+			m_storageRefreshed = now;
+		}
+	}
+	std::vector<uint32> clients;
+	{
+		wxMutexLocker lock(theApp->uploadqueue->GetUploadingListLock());
+		for (const auto &ref : theApp->uploadqueue->GetUploadingList()) {
+			clients.push_back(ref.GetClient()->ECID());
+		}
+	}
+	const auto uploading = [&clients](uint32 id) {
+		return std::find(clients.begin(), clients.end(), id) != clients.end();
+	};
+	for (auto it = m_retryAfter.begin(); it != m_retryAfter.end();) {
+		it = !uploading(it->first) || it->second <= now ? m_retryAfter.erase(it) : std::next(it);
+	}
+	for (auto it = m_lastDispatch.begin(); it != m_lastDispatch.end();) {
+		it = !uploading(it->first) ? m_lastDispatch.erase(it) : std::next(it);
+	}
+	for (auto it = m_clientStorage.begin(); it != m_clientStorage.end();) {
+		it = !uploading(it->first) ? m_clientStorage.erase(it) : std::next(it);
+	}
+	for (auto it = m_turns.begin(); it != m_turns.end();) {
+		it = !uploading(it->second.client) ? m_turns.erase(it) : std::next(it);
+	}
+	const auto lastDispatch = [this](uint32 id) {
+		const auto it = m_lastDispatch.find(id);
+		return it == m_lastDispatch.end() ? 0 : it->second;
+	};
+	// A client whose last read ended where its next block starts keeps its volume
+	// for a few reads: a disk then reads on without a seek.
+	const auto continuing = [this, now](uint32 id) {
+		const auto storage = m_clientStorage.find(id);
+		if (storage == m_clientStorage.end()) {
+			return false;
+		}
+		const auto turn = m_turns.find(storage->second);
+		return turn != m_turns.end() && turn->second.client == id && turn->second.continues &&
+		       turn->second.reads < 3 && now - turn->second.started < 50;
+	};
+	std::stable_sort(clients.begin(), clients.end(), [&](uint32 left, uint32 right) {
+		const bool leftContinues = continuing(left);
+		if (leftContinues != continuing(right)) {
+			return leftContinues;
+		}
+		return lastDispatch(left) < lastDispatch(right);
+	});
+	for (uint32 clientId : clients) {
+		if (!m_bRun || !m_pool->HasCapacity()) {
+			break;
+		}
+		if (m_pendingClients.count(clientId) || m_retryAfter.count(clientId)) {
+			continue;
+		}
+		// The volume is busy: skip the lookups and checks PrepareRead would repeat.
+		const auto known = m_clientStorage.find(clientId);
+		if (known != m_clientStorage.end() && !m_pool->CanSubmit(known->second)) {
+			continue;
+		}
+		auto req = PrepareRead(clientId);
+		if (!req) {
+			continue;
+		}
+		const std::string storage = req->storage;
+		if (m_pool->Submit(storage, req)) {
+			m_pendingClients.insert(clientId);
+			m_lastDispatch[clientId] = ++m_dispatchSequence;
+			auto &turn = m_turns[storage];
+			if (turn.client != clientId || !turn.continues) {
+				turn = Turn{ clientId, 0, now, false };
+			}
+			++turn.reads;
+			turn.continues = false;
+		}
+	}
+	QueueIdleCloses();
+}
+
+void CUploadDiskIOThread::DrainCompletions(bool deliver)
+{
+	bool dataQueued = false;
+	for (;;) {
+		auto completed = m_pool->TakeCompleted();
+		if (!completed.job) {
+			break;
+		}
+		if (completed.job->storageMap) {
+			if (deliver && !completed.error && completed.job->result == READ_OK) {
+				m_storageMap = std::move(*completed.job->storageMap);
+				m_storageMapReady = true;
+				if (!completed.job->discoverNetwork) {
+					m_storageRefreshed =
+						0; // follow the local snapshot with mapped drives
+				}
+				m_storageKeys.clear();
+				m_clientStorage.clear();
+				m_turns.clear();
+				m_pool->ReclassifyStorage([this](const ReadRequest_Struct &req,
+								  const std::string &previous) {
+					return req.storageMap ? previous
+							      : m_storageMap.Lookup(StoragePath(req.path),
+									WINDOWS_STORAGE);
+				});
+				for (auto &file : m_listOpenFiles) {
+					file->storage =
+						m_storageMap.Lookup(StoragePath(file->path), WINDOWS_STORAGE);
+				}
+			}
+			continue;
+		}
+		auto &req = completed.job;
+		m_pendingClients.erase(req->clientId);
+		if (deliver && req->result == READ_DEFERRED) {
+			// File completion may briefly park a request. Worker completion wakes must
+			// not turn that condition into a tight resubmission loop.
+			m_retryAfter[req->clientId] = GetTickCount64() + 500;
+		}
+		if (req->result == READ_OPEN_FAILED && req->pFileStruct) {
+			// CommitRead unshares the file; its cache entry must not wait 60 s for a slot.
+			m_listOpenFiles.remove(req->pFileStruct);
+		}
+		if (completed.error) {
+			AddDebugLogLineC(logClient, "Upload read worker failed with an unexpected exception");
+		}
+		if (deliver && !req->closeOnly &&
+			CommitRead(*req, completed.error ? READ_FAILED : req->result)) {
+			const auto turn = m_turns.find(req->storage);
+			if (turn != m_turns.end() && turn->second.client == req->clientId) {
+				turn->second.continues = req->continues;
+			}
+			dataQueued = ReadCompletionRoutine(*req) || dataQueued;
+		}
+	}
+	// Publish every ready result before waking the sender. Never wait for an
+	// outstanding read: a slow volume must not delay this batch's payload.
+	if (dataQueued && theApp->uploadBandwidthThrottler != nullptr) {
+		theApp->uploadBandwidthThrottler->NewUploadDataAvailable();
+	}
+}
+
+void CUploadDiskIOThread::QueueIdleCloses()
+{
+	const uint64 now = GetTickCount64();
+	for (auto it = m_listOpenFiles.end(); it != m_listOpenFiles.begin() && m_pool->HasCapacity();) {
+		--it;
+		const auto &file = *it;
+		if (file.use_count() == 1 &&
+			(m_needCacheSlot || now - file->lastRead >= 1000 * MAX_IDLE_OPEN_FILE_SECONDS)) {
+			auto req = std::make_unique<ReadRequest_Struct>();
+			req->closeOnly = true;
+			req->pFileStruct = file;
+			req->path = file->path;
+			req->storage = file->storage;
+			if (m_pool->Submit(req->storage, req)) {
+				it = m_listOpenFiles.erase(it);
+				m_needCacheSlot = false;
+			}
+		}
+	}
+}
+
+// Returns the next block to read for this client, or nullptr if there is none or it is enough
+// blocks ahead already.
+std::unique_ptr<ReadRequest_Struct> CUploadDiskIOThread::PrepareRead(uint32 clientId)
+{
+	wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
+	CUpDownClient *client = theApp->uploadqueue->FindUploadingClient(clientId);
+	if (client == nullptr || client->m_bIOError || client->GetSocket() == nullptr ||
+		!client->IsConnected()) {
+		return nullptr;
+	}
 	wxMutexLocker lockBlockLists(client->m_blockListLock);
 
-	// eMule ref: lines 192-207 — check payload buffer, early return if full
-	// eMule ref: lines 193-196 — GetQueueSessionPayloadUp() is probably outdated, so also
-	// add the value reported by the socket as sent since the last timer tick.
-	// PeekSentPayload() is non-resetting (does not consume the counter used by SendBlockData())
-	// and is protected by m_sendLocker. Calling from the disk thread is safe: we hold
-	// uploadLock (taken by Entry() before calling this function), which prevents the socket
-	// from being freed — disconnect/cleanup requires uploadLock. (eMule ref: line 187)
-	sint64 nCurQueueSessionPayloadUp = client->m_nCurQueueSessionPayloadUp;
-	CClientTCPSocket* pSock = client->GetSocket();
-	if (pSock != NULL)
-		nCurQueueSessionPayloadUp += (sint64)pSock->PeekSentPayload();
-	sint64 addedPayloadQueueSession = client->m_addedPayloadQueueSession;
+	CClientTCPSocket *pSock = client->GetSocket();
+	const bool bFastUpload = client->GetUploadDatarate() > BIGBUFFER_MINDATARATE;
+	// Preserve the one-or-ten-block target. Only data requested by the peer
+	// can be read; this queue covers storage latency, not data in flight.
+	const uint32 nBufferLimit = bFastUpload ? ((10 * EMBLOCKSIZE) + 1) : (EMBLOCKSIZE + 1);
+	pSock->SetUploadBufferTarget(nBufferLimit);
 
-	// eMule ref: lines 199-201
-	bool bFastUpload = client->GetUploadDatarate() > BIGBUFFER_MINDATARATE;
-	const uint32 nBufferLimit = bFastUpload ? ((5 * EMBLOCKSIZE) + 1) : (EMBLOCKSIZE + 1);
-
-	if (client->m_BlockRequests_queue.empty() ||
-		(addedPayloadQueueSession > nCurQueueSessionPayloadUp &&
-		 (uint32)(addedPayloadQueueSession - nCurQueueSessionPayloadUp) > nBufferLimit))
-	{
-		return;
+	if (client->m_BlockRequests_queue.empty() || pSock->QueuedUploadPayload() >= nBufferLimit) {
+		return nullptr;
 	}
 
 	try {
-		// eMule ref: lines 211-212 — buffer while below limit
-		while (!client->m_BlockRequests_queue.empty() &&
-			   (addedPayloadQueueSession <= nCurQueueSessionPayloadUp ||
-			    (uint32)(addedPayloadQueueSession - nCurQueueSessionPayloadUp) < nBufferLimit))
-		{
-			Requested_Block_Struct* currentblock = client->m_BlockRequests_queue.front();
+		Requested_Block_Struct *currentblock = client->m_BlockRequests_queue.front();
 
-			// eMule ref: lines 215-223 — check file ID switch; defer to main thread
-			if (md4cmp(currentblock->FileID, client->GetUploadFileID().GetHash()) != 0)
-			{
-				AddDebugLogLineN(logClient, "CUploadDiskIOThread::StartCreateNextBlockPackage: Switched fileid, waiting for mainthread");
-				return;
-			}
-
-			// eMule ref: lines 227-244 — resolve file from shared list
-			CKnownFile* srcfile = theApp->sharedfiles->GetFileByID(CMD4Hash(currentblock->FileID));
-			if (srcfile == NULL) {
-				throw wxString("requested file not found");
-			}
-
-			CPartFile* srcPartFile = srcfile->IsPartFile() ? static_cast<CPartFile*>(srcfile) : NULL;
-
-			// eMule ref: lines 247-252 — validate block offsets
-			if (currentblock->EndOffset > srcfile->GetFileSize()) {
-				throw wxString(CFormat("Asked for data up to %d beyond end of file (%d)")
-					% currentblock->EndOffset % srcfile->GetFileSize());
-			} else if (currentblock->StartOffset > currentblock->EndOffset) {
-				throw wxString(CFormat("Asked for invalid block (start %d > end %d)")
-					% currentblock->StartOffset % currentblock->EndOffset);
-			}
-
-			uint64 togo = currentblock->EndOffset - currentblock->StartOffset;
-			if (togo > EMBLOCKSIZE * 3) {
-				throw wxString(CFormat("Client requested too large block (%d > %d)")
-					% togo % (EMBLOCKSIZE * 3));
-			}
-
-			// eMule ref: lines 256-298 — find/create file struct in m_listOpenFiles
-			// In eMule this opens a HANDLE; here we track per-file metadata only.
-			// CFileArea opens the file internally as needed.
-			OpenFile_Struct* pFileStruct = NULL;
-			for (std::list<OpenFile_Struct*>::iterator it = m_listOpenFiles.begin(); it != m_listOpenFiles.end(); ++it)
-			{
-				if (md4cmp((*it)->ucMD4FileHash, currentblock->FileID) == 0) {
-					pFileStruct = *it;
-					break;
-				}
-			}
-			if (pFileStruct == NULL)
-			{
-				pFileStruct = new OpenFile_Struct;
-				md4cpy(pFileStruct->ucMD4FileHash, currentblock->FileID);
-				pFileStruct->nInUse = 0;
-				pFileStruct->bCompress = (GetFiletype(srcfile->GetFileName()) != ftArchive);
-				pFileStruct->uFileSize = (uint64)srcfile->GetFileSize();
-				m_listOpenFiles.push_back(pFileStruct);
-			}
-
-			// eMule ref: lines 301-345 — ReadFile(OVERLAPPED) → replaced with CFileArea::ReadAt()
-			// Read is synchronous on this thread; go straight to m_listFinishedIO (no pending list).
-			ReadRequest_Struct* req = new ReadRequest_Struct;
-			req->pFileStruct = pFileStruct;
-			req->pClient = client;
-			req->uStartOffset = currentblock->StartOffset;
-			req->uEndOffset = currentblock->EndOffset;
-			req->pBlock = currentblock;  // snapshot before moving to DoneBlocks_list
-
-			if (srcPartFile) {
-				if (!srcPartFile->IsComplete(currentblock->StartOffset, currentblock->EndOffset - 1)) {
-					delete req;
-					throw wxString(CFormat("Asked for incomplete block (%d - %d)")
-						% currentblock->StartOffset % (currentblock->EndOffset - 1));
-				}
-				if (!srcPartFile->ReadData(req->area, currentblock->StartOffset, (uint32)togo)) {
-					delete req;
-					throw wxString("Failed to read from requested partfile");
-				}
-			} else {
-				CFileAutoClose file;
-				CPath fullname = srcfile->GetFilePath().JoinPaths(srcfile->GetFileName());
-				if (!file.Open(fullname, CFile::read)) {
-					AddLogLineN(CFormat(_("Failed to open file (%s), removing from list of shared files.")) % srcfile->GetFileName());
-					theApp->sharedfiles->RemoveFile(srcfile);
-					delete req;
-					throw wxString("Failed to open requested file");
-				}
-				req->area.ReadAt(file, currentblock->StartOffset, (uint32)togo);
-			}
-			req->area.CheckError();
-
-			pFileStruct->nInUse++;
-
-			// Set upload file ID on the client — mirrors eMule's SetUploadFileID call in the main thread path
-			client->SetUploadFileID(srcfile);
-
-			// eMule ref: line 343 — add to m_listFinishedIO (skipping m_listPendingIO)
-			m_listFinishedIO.push_back(req);
-
-			// eMule ref: lines 347-349
-			addedPayloadQueueSession += togo;
-			client->m_addedPayloadQueueSession += togo;
-			srcfile->statistic.AddTransferred(togo);
-			client->m_DoneBlocks_list.push_front(client->m_BlockRequests_queue.front());
-			client->m_BlockRequests_queue.pop_front();
+		if (md4cmp(currentblock->FileID, client->GetUploadFileID().GetHash()) != 0) {
+			AddDebugLogLineN(logClient,
+				"CUploadDiskIOThread::StartCreateNextBlockPackage: Switched fileid, "
+				"waiting for mainthread");
+			return nullptr;
 		}
-	} catch (const wxString& DEBUG_ONLY(error)) {
-		AddDebugLogLineN(logClient, CFormat("CUploadDiskIOThread: error for client '%s': %s")
-			% client->GetUserName() % error);
-		client->m_bIOError = true;
-	} catch (const CIOFailureException& error) {
-		AddDebugLogLineC(logClient, "CUploadDiskIOThread: IO failure: " + error.what());
-		client->m_bIOError = true;
-	} catch (const CEOFException&) {
-		AddDebugLogLineN(logClient, "CUploadDiskIOThread: EOF reading block");
-		client->m_bIOError = true;
-	}
-}
 
+		CKnownFile *srcfile = theApp->sharedfiles->GetFileByID(CMD4Hash(currentblock->FileID));
+		if (srcfile == nullptr) {
+			throw wxString("requested file not found");
+		}
 
-// eMule ref: CUploadDiskIOThread::ReadCompletetionRoutine() — line 369
-void CUploadDiskIOThread::ReadCompletionRoutine(ReadRequest_Struct* req)
-{
-	if (req == NULL) {
-		wxASSERT(false);
-		return;
-	}
+		if (currentblock->EndOffset > srcfile->GetFileSize()) {
+			throw wxString(CFormat("Asked for data up to %d beyond end of file (%d)") %
+				       currentblock->EndOffset % srcfile->GetFileSize());
+		} else if (currentblock->StartOffset >= currentblock->EndOffset) {
+			throw wxString(CFormat("Asked for invalid block (start %d > end %d)") %
+				       currentblock->StartOffset % currentblock->EndOffset);
+		}
 
-	bool bError = false;
+		uint64 togo = currentblock->EndOffset - currentblock->StartOffset;
+		if (togo > EMBLOCKSIZE * 3) {
+			throw wxString(CFormat("Client requested too large block (%d > %d)") % togo %
+				       (EMBLOCKSIZE * 3));
+		}
 
-	// eMule ref: lines 388-406 — check client is still in upload list
-	// Hold uploadLock through SendPacket to prevent the socket from being freed
-	// by a concurrent disconnect; matches eMule's design (lock scope to line 482).
-	{
-		wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
-		const CClientRefList& uploadList = theApp->uploadqueue->GetUploadingList();
+		CPartFile *partFile = nullptr;
+		CPath filePath;
+		if (srcfile->IsPartFile()) {
+			CPartFile *srcPartFile = static_cast<CPartFile *>(srcfile);
+			if (!srcPartFile->IsComplete(
+				    currentblock->StartOffset, currentblock->EndOffset - 1)) {
+				throw wxString(CFormat("Asked for incomplete block (%d - %d)") %
+					       currentblock->StartOffset % (currentblock->EndOffset - 1));
+			}
+			partFile = srcPartFile;
+			filePath = srcPartFile->GetFullName();
+		} else {
+			filePath = srcfile->GetFilePath().JoinPaths(srcfile->GetFileName());
+		}
 
-		bool bFound = false;
-		for (CClientRefList::const_iterator it = uploadList.begin(); it != uploadList.end(); ++it)
-		{
-			if (it->GetClient() == req->pClient) {
-				bFound = true;
+		const std::string path = StoragePath(filePath);
+		auto storage = m_storageKeys.find(path);
+		if (storage == m_storageKeys.end()) {
+			storage =
+				m_storageKeys.emplace(path, m_storageMap.Lookup(path, WINDOWS_STORAGE)).first;
+			if (!WINDOWS_STORAGE && m_readDirectories.size() < 4096) {
+				m_readDirectories.insert(StoragePath(filePath.GetPath()));
+			}
+		}
+		m_clientStorage[clientId] = storage->second;
+		if (!m_pool->CanSubmit(storage->second)) {
+			return nullptr;
+		}
+		auto req = std::make_unique<ReadRequest_Struct>();
+		req->session = client->m_uploadReadSession;
+		req->clientId = clientId;
+		md4cpy(req->ucMD4FileHash, currentblock->FileID);
+		req->uStartOffset = currentblock->StartOffset;
+		req->uEndOffset = currentblock->EndOffset;
+		req->path = filePath;
+		req->storage = storage->second;
+		req->bCompress = IsUploadCompressible(srcfile->GetFileName());
+		if (partFile != nullptr) {
+			// Safe to pin: Delete() takes uploadLock before waiting for these pins.
+			// Part files read through their own handle and need no cache entry.
+			++partFile->m_pendingUploadReads;
+			req->pPartFile = partFile;
+			return req;
+		}
+		for (auto it = m_listOpenFiles.begin(); it != m_listOpenFiles.end(); ++it) {
+			if ((*it)->path.GetRaw() == req->path.GetRaw() && (*it)->storage == req->storage &&
+				md4cmp((*it)->ucMD4FileHash, req->ucMD4FileHash) == 0) {
+				req->pFileStruct = *it;
+				m_listOpenFiles.splice(m_listOpenFiles.begin(), m_listOpenFiles, it);
 				break;
 			}
 		}
-
-		if (!bFound) {
-			AddDebugLogLineN(logClient, "CUploadDiskIOThread::ReadCompletionRoutine: Client not found in uploadlist anymore, discarding block");
-			bError = true;
-		}
-
-		// eMule ref: lines 408-482 — create packets and send
-		if (!bError)
-		{
-			CUpDownClient* client = req->pClient;
-			CClientTCPSocket* pSocket = client->GetSocket();
-
-			// eMule ref: lines 420-422 — check socket still connected
-			if (pSocket == NULL || !client->IsConnected()) {
-				AddDebugLogLineN(logClient, "CUploadDiskIOThread::ReadCompletionRoutine: Client has no connected socket");
-				bError = true;
-				client->m_bIOError = true;
-			}
-
-			if (!bError)
-			{
-				// eMule ref: lines 428-447 — decide compression
-				// Disable compression if socket is starved and data rate is high.
-				// Once disabled for a client, stays disabled for the session.
-				bool bUseCompression = false;
-				if (!client->m_bDisableCompression && req->pFileStruct->bCompress && client->m_byDataCompVer == 1)
-				{
-					if ((sint32)m_listFinishedIO.size() > MAX_FINISHED_REQUESTS_COMPRESSION &&
-						theStats::GetUploadRate() > SLOT_COMPRESSIONCHECK_DATARATE)
-					{
-						client->m_bDisableCompression = true;
-					}
-					else if (client->GetUploadDatarate() > SLOT_COMPRESSIONCHECK_DATARATE &&
-						     pSocket != NULL && !pSocket->HasQueues(true) && !pSocket->IsBusyQuickCheck())
-					{
-						client->m_bDisableCompression = true;
-					}
-					else {
-						bUseCompression = true;
-					}
-				}
-
-				// eMule ref: lines 454-470 — CreateStandardPackets() or CreatePackedPackets()
-				// Build packets into a local list, then send them out.
-				// File ID was set in StartCreateNextBlockPackage when srcfile was resolved.
-				CPacketList packetList;
-				uint32 data_rate = client->GetUploadDatarate();
-				if (bUseCompression) {
-					CreatePackedPackets(req->area.GetBuffer(),
-						req->uStartOffset, req->uEndOffset, packetList,
-						req->pFileStruct->ucMD4FileHash, data_rate);
-				} else {
-					CreateStandardPackets(req->area.GetBuffer(),
-						req->uStartOffset, req->uEndOffset, packetList,
-						req->pFileStruct->ucMD4FileHash, data_rate);
-				}
-
-				// eMule ref: lines 478-482 — send all packets
-				for (CPacketList::iterator it = packetList.begin(); it != packetList.end(); ++it)
-				{
-					theStats::AddUploadToSoft(client->GetClientSoft(), it->second);
-					pSocket->SendPacket(it->first, true, false, it->second);
-				}
-
-				// eMule ref: line 471
-				m_bSignalThrottler = true;
+		if (!req->pFileStruct) {
+			req->pFileStruct = std::make_shared<OpenFile_Struct>();
+			auto &file = *req->pFileStruct;
+			md4cpy(file.ucMD4FileHash, req->ucMD4FileHash);
+			file.path = req->path;
+			file.storage = req->storage;
+			if (m_listOpenFiles.size() < MAX_CACHED_OPEN_FILES) {
+				file.cached = true;
+				m_listOpenFiles.push_front(req->pFileStruct);
+			} else {
+				m_needCacheSlot = true;
 			}
 		}
-	} // uploadLock released here
-
-	// eMule ref: line 493 — ReleaseOvOpenFile
-	ReleaseOpenFile(req->pFileStruct);
-	delete req;
+		req->pFileStruct->lastRead = GetTickCount64();
+		return req;
+	} catch (const wxString &DEBUG_ONLY(error)) {
+		AddDebugLogLineN(logClient,
+			CFormat("CUploadDiskIOThread: error for client '%s': %s") % client->GetUserName() %
+				error);
+		client->m_bIOError = true;
+	}
+	return nullptr;
 }
 
-
-// eMule ref: CUploadDiskIOThread::ReleaseOvOpenFile() — line 498
-bool CUploadDiskIOThread::ReleaseOpenFile(OpenFile_Struct* pFileStruct)
+// Runs with no locks held, and touches neither the client nor the file object, except the
+// pinned part file's ReadData and GetStatus.
+CUploadDiskIOThread::ReadResult CUploadDiskIOThread::ReadBlock(ReadRequest_Struct *req)
 {
-	for (std::list<OpenFile_Struct*>::iterator it = m_listOpenFiles.begin(); it != m_listOpenFiles.end(); ++it)
+	if (req->storageMap) {
+		const bool refreshed = req->storageMap->Refresh(req->discoverNetwork);
+		req->storageMap->ResolveDirectories(req->resolveDirectories);
+		return refreshed ? READ_OK : READ_FAILED;
+	}
+	// Pins and uncached handles are released on this worker even when allocation,
+	// opening or reading throws; the coordinator never waits for that filesystem.
+	struct Cleanup
 	{
-		if (*it == pFileStruct) {
-			pFileStruct->nInUse--;
-			if (pFileStruct->nInUse == 0) {
-				// eMule: CloseHandle(hFile). We have no persistent handle — CFileArea already closed.
-				m_listOpenFiles.erase(it);
-				delete pFileStruct;
+		ReadRequest_Struct *req;
+		~Cleanup() noexcept
+		{
+			try {
+				// An exception can leave a mapped area: it references the part file, so
+				// unmap it before the pin goes, and clear its SIGBUS flag so ~CFileArea
+				// cannot throw on the coordinator. A heap area still holds the payload.
+				if (req->area.IsMapped()) {
+					req->area.Close();
+					try {
+						req->area.CheckError();
+					} catch (const CIOFailureException &) {
+					}
+				}
+				req->ReleasePartFile();
+				// Open can fail, and the stale-handle retry closes before throwing. In both
+				// cases this cleanup still owns the uncached entry, but no open handle.
+				const auto &file = req->pFileStruct;
+				if (file && (!file->cached || req->closeOnly) && file->file.IsOpened()) {
+					file->file.Close();
+				}
+			} catch (const CMuleException &error) {
+				AddDebugLogLineC(logClient,
+					wxString("CUploadDiskIOThread: cleanup failed: ") + error.what());
+			} catch (...) {
+				AddDebugLogLineC(logClient,
+					"CUploadDiskIOThread: cleanup failed with an unexpected exception");
 			}
-			return true;
 		}
+	} cleanup{ req };
+	if (req->closeOnly) {
+		return READ_OK;
 	}
-	wxASSERT(false);
-	return false;
-}
-
-
-// eMule 0.70b ref: CUploadDiskIOThread::CreateStandardPackets()
-void CUploadDiskIOThread::CreateStandardPackets(const uint8_t* buffer, uint64 startOffset, uint64 endOffset, CPacketList& packetList, const uint8_t* fileHash, uint32 uploadDatarate)
-{
-	uint32 togo = (uint32)(endOffset - startOffset);
-
-	CMemFile memfile(buffer, togo);
-	// Adaptive chunk size: scale with per-slot speed, floor 10 KiB, ceil EMBLOCKSIZE.
-	// /8 => ~125 ms of data per chunk; enough to saturate a TCP segment burst
-	// without making per-packet latency awful on slow peers.
-	// uploadDatarate is 0 at session start; the floor keeps behavior sane.
-	// Ceiling at EMBLOCKSIZE (180 KiB): one packet per block — no benefit
-	// in going higher since the receiver requests blocks of this size.
-	const uint32 chunkSize = std::min(std::max(uploadDatarate / 8u, 10240u), (uint32)EMBLOCKSIZE);
-	uint32 nPacketSize = (togo <= chunkSize + 2600u) ? togo : chunkSize;
-
-	while (togo){
-		if (togo < nPacketSize*2) {
-			nPacketSize = togo;
-		}
-
-		wxASSERT(nPacketSize);
-		togo -= nPacketSize;
-
-		uint64 endpos = (endOffset - togo);
-		uint64 startpos = endpos - nPacketSize;
-
-		bool bLargeBlocks = (startpos > 0xFFFFFFFF) || (endpos > 0xFFFFFFFF);
-
-		CMemFile data(nPacketSize + 16 + 2 * (bLargeBlocks ? 8 : 4));
-		data.WriteHash(CMD4Hash(fileHash));
-		if (bLargeBlocks) {
-			data.WriteUInt64(startpos);
-			data.WriteUInt64(endpos);
+	CFileArea &area = req->area;
+	const uint32 togo = static_cast<uint32>(req->uEndOffset - req->uStartOffset);
+	ReadResult result = READ_OK;
+	try {
+		if (req->pPartFile != nullptr) {
+			bool handleClosed = false;
+			if (!req->pPartFile->ReadData(area, req->uStartOffset, togo, &handleClosed)) {
+				// A closed handle means PerformFileComplete got there first: the download
+				// finished and the file is on its way to Incoming. That is not this
+				// client's fault, and an error would set m_bIOError and have
+				// CUploadQueue::Process drop it, undoing the graceful SuspendUpload() that
+				// parked it on the waiting list to survive the completion. Defer to the
+				// main thread, as the file-id switch does.
+				//
+				// Only for that specific failure: any other false is a real error and must
+				// still be reported as one.
+				if (handleClosed && req->pPartFile->GetStatus() == PS_COMPLETING) {
+					AddDebugLogLineN(logClient,
+						"CUploadDiskIOThread::StartCreateNextBlockPackage:"
+						" file completing, waiting for mainthread");
+					result = READ_DEFERRED;
+				} else {
+					AddDebugLogLineN(logClient,
+						"CUploadDiskIOThread: Failed to read from requested "
+						"partfile");
+					result = READ_FAILED;
+				}
+			}
 		} else {
-			data.WriteUInt32(startpos);
-			data.WriteUInt32(endpos);
+			// A cached handle can go stale (NFS ESTALE, SMB reconnect): reopen it once.
+			CFileAutoClose &file = req->pFileStruct->file;
+			for (int attempt = 0;; ++attempt) {
+				try {
+					// shareDelete: a cached handle must not block a rename or delete on
+					// Windows.
+					if (!file.IsOpened() && !file.Open(req->path, CFile::read, true)) {
+						result = READ_OPEN_FAILED;
+					} else {
+						area.ReadAt(file, req->uStartOffset, togo);
+					}
+					break;
+				} catch (const CIOFailureException &) {
+					file.Close();
+					if (attempt > 0) {
+						throw;
+					}
+				}
+			}
 		}
-		char *tempbuf = new char[nPacketSize];
-		memfile.Read(tempbuf, nPacketSize);
-		data.Write(tempbuf, nPacketSize);
-		delete [] tempbuf;
-		CPacket* packet = new CPacket(data, (bLargeBlocks ? OP_EMULEPROT : OP_EDONKEYPROT), (bLargeBlocks ? (uint8)OP_SENDINGPART_I64 : (uint8)OP_SENDINGPART));
-		theStats::AddUpOverheadFileRequest(16 + 2 * (bLargeBlocks ? 8 : 4));
-		packetList.push_back(std::make_pair(packet, nPacketSize));
+		if (result == READ_OK) {
+			// An mmap read only maps the range: fault it in on the worker so filesystem
+			// reads and SIGBUS handling cannot stall the coordinator while it builds packets.
+			area.Prefault();
+			if (area.IsMapped()) {
+				// Heap reads already own their buffer. Only mapped reads need a copy so
+				// packet construction cannot fault file pages on the coordinator.
+				req->data.assign(area.GetBuffer(), area.GetBuffer() + togo);
+				// A page can fault again during the copy, after Prefault touched it.
+				area.CheckError();
+				area.Close();
+			}
+		}
+	} catch (const CIOFailureException &error) {
+		AddDebugLogLineC(logClient, "CUploadDiskIOThread: IO failure: " + error.what());
+		result = READ_FAILED;
+	} catch (const CEOFException &) {
+		AddDebugLogLineN(logClient, "CUploadDiskIOThread: EOF reading block");
+		result = READ_FAILED;
 	}
+	if (result != READ_OK) {
+		// Failed mapped reads must also unmap on their worker, before handing the
+		// request back for validation/discard on the coordinator.
+		area.Close();
+	}
+	return result;
 }
 
-
-// eMule 0.70b ref: CUploadDiskIOThread::CreatePackedPackets()
-void CUploadDiskIOThread::CreatePackedPackets(const uint8_t* buffer, uint64 startOffset, uint64 endOffset, CPacketList& packetList, const uint8_t* fileHash, uint32 uploadDatarate)
+// Takes the block off the client's queue. Returns false if it must not be sent.
+bool CUploadDiskIOThread::CommitRead(ReadRequest_Struct &req, ReadResult result)
 {
-	uint32 togo = (uint32)(endOffset - startOffset);
-	uLongf newsize = togo+300;
-	CScopedArray<uint8_t> output(newsize);
-	// eMule 0.70b: use compression level 1 instead of 9 — for typical 10240-byte
-	// blocks the size difference is small (~4-12%) but level 1 is 1.5-2.5x faster.
-	uint16 result = compress2(output.get(), &newsize, buffer, togo, 1);
-	if (result != Z_OK || togo <= newsize){
-		CreateStandardPackets(buffer, startOffset, endOffset, packetList, fileHash, uploadDatarate);
-		return;
+	wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
+	CUpDownClient *client = theApp->uploadqueue->FindUploadingClient(req.clientId);
+	if (client == nullptr || result == READ_DEFERRED) {
+		return false;
+	}
+	wxMutexLocker lockBlockLists(client->m_blockListLock);
+
+	CKnownFile *srcfile = theApp->sharedfiles->GetFileByID(CMD4Hash(req.ucMD4FileHash));
+
+	// The lists are cleared only after the client leaves the upload list, so a client
+	// that has left and come back while the read ran may have a different block in front.
+	// Only this thread pops the queue, so an unchanged front is the block that was read.
+	// Checked before the error below: a stale read must not fail the client's new session.
+	Requested_Block_Struct *currentblock =
+		client->m_BlockRequests_queue.empty() ? nullptr : client->m_BlockRequests_queue.front();
+	if (client->m_uploadReadSession != req.session || currentblock == nullptr ||
+		md4cmp(currentblock->FileID, req.ucMD4FileHash) != 0 ||
+		md4cmp(currentblock->FileID, client->GetUploadFileID().GetHash()) != 0 ||
+		currentblock->StartOffset != req.uStartOffset || currentblock->EndOffset != req.uEndOffset) {
+		return false;
 	}
 
-	CMemFile memfile(output.get(), newsize);
-
-	uint32 totalPayloadSize = 0;
-	uint32 oldSize = togo;
-	togo = newsize;
-	// Adaptive chunk size — see CreateStandardPackets for rationale.
-	const uint32 chunkSize = std::min(std::max(uploadDatarate / 8u, 10240u), (uint32)EMBLOCKSIZE);
-	uint32 nPacketSize = (togo <= chunkSize + 2600u) ? togo : chunkSize;
-
-	while (togo) {
-		if (togo < nPacketSize*2) {
-			nPacketSize = togo;
-		}
-		togo -= nPacketSize;
-
-		bool isLargeBlock = (startOffset > 0xFFFFFFFF) || (endOffset > 0xFFFFFFFF);
-
-		CMemFile data(nPacketSize + 16 + (isLargeBlock ? 12 : 8));
-		data.WriteHash(CMD4Hash(fileHash));
-		if (isLargeBlock) {
-			data.WriteUInt64(startOffset);
-		} else {
-			data.WriteUInt32(startOffset);
-		}
-		data.WriteUInt32(newsize);
-		char *tempbuf = new char[nPacketSize];
-		memfile.Read(tempbuf, nPacketSize);
-		data.Write(tempbuf,nPacketSize);
-		delete [] tempbuf;
-		CPacket* packet = new CPacket(data, OP_EMULEPROT, (isLargeBlock ? OP_COMPRESSEDPART_I64 : OP_COMPRESSEDPART));
-
-		// approximate payload size
-		uint32 payloadSize = static_cast<uint32>(
-			(static_cast<uint64>(nPacketSize) * oldSize) /
-			newsize);
-
-		if (togo == 0 && totalPayloadSize+payloadSize < oldSize) {
-			payloadSize = oldSize-totalPayloadSize;
-		}
-
-		totalPayloadSize += payloadSize;
-
-		theStats::AddUpOverheadFileRequest(24);
-		packetList.push_back(std::make_pair(packet, payloadSize));
+	if (result == READ_OPEN_FAILED && srcfile != nullptr) {
+		AddLogLineN(CFormat(_("Failed to open file (%s), removing from list of shared files.")) %
+			    srcfile->GetFileName());
+		theApp->sharedfiles->RemoveFile(srcfile);
 	}
+
+	if (result != READ_OK || srcfile == nullptr) {
+		client->m_bIOError = true;
+		return false;
+	}
+
+	// Mirrors eMule's SetUploadFileID call in the main thread path.
+	client->SetUploadFileID(srcfile);
+
+	uint64 togo = req.uEndOffset - req.uStartOffset;
+	srcfile->statistic.AddTransferred(togo);
+	PushDoneBlock(client->m_DoneBlocks_list, currentblock);
+	client->m_BlockRequests_queue.pop_front();
+	const Requested_Block_Struct *next =
+		client->m_BlockRequests_queue.empty() ? nullptr : client->m_BlockRequests_queue.front();
+	req.continues = next != nullptr && md4cmp(next->FileID, req.ucMD4FileHash) == 0 &&
+			next->StartOffset == req.uEndOffset;
+	return true;
 }
+
+// eMule ref: CUploadDiskIOThread::ReadCompletetionRoutine()
+bool CUploadDiskIOThread::ReadCompletionRoutine(ReadRequest_Struct &req)
+{
+	bool dataQueued = false;
+
+	// The packets are built without uploadLock. Building allocates and copies the block, and
+	// compresses it for clients that take that; an allocation the kernel stalls under memory
+	// pressure then held the lock for seconds, while the main thread needs it to add or drop
+	// an upload slot.
+	bool useCompression = false;
+	uint32 dataRate = 0;
+	const CClientTCPSocket *packedFor = nullptr;
+	{
+		wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
+		CUpDownClient *client = theApp->uploadqueue->FindUploadingClient(req.clientId);
+
+		if (client == nullptr) {
+			AddDebugLogLineN(logClient,
+				"CUploadDiskIOThread::ReadCompletionRoutine: Client not found in uploadlist "
+				"anymore, discarding block");
+		} else if (client->GetSocket() == nullptr || !client->IsConnected()) {
+			AddDebugLogLineN(logClient,
+				"CUploadDiskIOThread::ReadCompletionRoutine: Client has no connected socket");
+			client->m_bIOError = true;
+		} else {
+			CClientTCPSocket *pSocket = client->GetSocket();
+			// Disable compression if the socket is starved and the data rate is high. Once
+			// disabled for a client it stays disabled for the session.
+			if (!client->m_bDisableCompression && req.bCompress && client->m_byDataCompVer == 1) {
+				if (client->GetUploadDatarate() > SLOT_COMPRESSIONCHECK_DATARATE &&
+					!pSocket->HasQueues(true) && !pSocket->IsBusyQuickCheck()) {
+					client->m_bDisableCompression = true;
+				} else {
+					useCompression = true;
+				}
+			}
+			dataRate = client->GetUploadDatarate();
+			packedFor = pSocket;
+		}
+	}
+
+	if (packedFor != nullptr) {
+		// CommitRead set the file ID.
+		CPacketList packetList;
+		const uint8_t *payload = req.data.empty() ? req.area.GetBuffer() : req.data.data();
+		if (useCompression) {
+			UploadPacketBuilder::Packed(payload,
+				req.uStartOffset,
+				req.uEndOffset,
+				packetList,
+				req.ucMD4FileHash,
+				dataRate,
+				&theStats::AddUpOverheadFileRequest);
+		} else {
+			UploadPacketBuilder::Standard(payload,
+				req.uStartOffset,
+				req.uEndOffset,
+				packetList,
+				req.ucMD4FileHash,
+				dataRate,
+				&theStats::AddUpOverheadFileRequest);
+		}
+
+		// Held through SendPacket so a concurrent disconnect cannot free the socket, as in
+		// eMule. The block belongs to the connection and upload session it was read for.
+		{
+			wxMutexLocker uploadLock(theApp->uploadqueue->GetUploadingListLock());
+			CUpDownClient *client = theApp->uploadqueue->FindUploadingClient(req.clientId);
+			CClientTCPSocket *pSocket = client ? client->GetSocket() : nullptr;
+			if (client != nullptr && pSocket == packedFor && client->IsConnected()) {
+				// A slot can be reused while packets are built. Keep the read session
+				// stable from this final check until every packet reaches the socket.
+				wxMutexLocker lockBlockLists(client->m_blockListLock);
+				if (client->m_uploadReadSession == req.session) {
+					for (const auto &packet : packetList) {
+						theStats::AddUploadToSoft(
+							client->GetClientSoft(), packet.second);
+						pSocket->SendPacket(packet.first, true, false, packet.second);
+					}
+					packetList.clear();
+					dataQueued = true;
+				}
+			} else {
+				AddDebugLogLineN(logClient,
+					"CUploadDiskIOThread::ReadCompletionRoutine: Client left or "
+					"reconnected while its block was packed, discarding it");
+			}
+		}
+		for (const auto &packet : packetList) {
+			delete packet.first;
+		}
+	}
+
+	return dataQueued;
+}
+
 // File_checked_for_headers
