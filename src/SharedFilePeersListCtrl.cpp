@@ -31,9 +31,10 @@ CGenericClientListCtrlColumn s_sources_column_info[] = { { ColumnUserName, wxTRA
 	{ ColumnUserSpeedDown, wxTRANSLATE("Download Speed"), 65 },
 	{ ColumnUserUploaded, wxTRANSLATE("Uploaded"), 65 },
 	{ ColumnUserSpeedUp, wxTRANSLATE("Upload Speed"), 65 },
-	{ ColumnUserSpeedUpStable, wxTRANSLATE("Upload Speed Stable"), 65 },
-	{ ColumnUserSpeedUpWarnings, wxTRANSLATE("Upload Warnings"), 65 },
-	{ ColumnUserSpeedUpQuality, wxTRANSLATE("Upload Quality"), 65 },
+	// Broadband branch. Not marked for translation, so the catalogs stay the ones of upstream.
+	{ ColumnUserSpeedUpStable, "Upload Speed Stable", 65 },
+	{ ColumnUserSpeedUpWarnings, "Upload Warnings", 65 },
+	{ ColumnUserSpeedUpQuality, "Upload Quality", 65 },
 	{ ColumnUserAvailable, wxTRANSLATE("Parts on Peer"), 170 },
 	{ ColumnUserVersion, wxTRANSLATE("Version"), 50 },
 	{ ColumnUserQueueRankLocal, wxTRANSLATE("Upload Status"), 70 },
